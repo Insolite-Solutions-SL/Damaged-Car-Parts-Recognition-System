@@ -155,19 +155,24 @@ python datasetProcessorTool.py --input-dir data --output-dir data_ready --input-
 
 ### Mapeo de Clases
 
-El mapeo de clases se define en el archivo `configs/extended_mapping.yaml` y permite unificar las diferentes nomenclaturas de los datasets a un conjunto común de clases:
+El mapeo de clases se define en el archivo `configs/extended_mapping.yaml` y unifica las nomenclaturas de los datasets en 8 clases de **daño** (los nombres y el orden de `target_classes` son un contrato con el runtime):
 
 ```yaml
-target_classes:
-  - damaged door
-  - damaged window
-  # ...otras clases
-
-class_mapping:
-  crack: damaged window
-  collapse: damaged door
+target_classes: [damaged door, damaged window, ...]   # no reordenar
+class_mapping:                 # solo daños
+  Headlight-Damage: damaged headlight
   # ...otros mapeos
+drop_classes: [door, headlight, mirror, wheel, tire flat, ...]   # partes intactas / neumáticos: NO son daño
+decisions:                     # decisiones del dueño del dataset, con valor por defecto por fuente
+  scratch: {sources: {scratch: dent, dent-or-scratch: dent}, choices: [dent, drop]}
+  body_crack: {sources: {crack: drop}, choices: [drop, dent, damaged window]}
+  glass: {sources: {...}, choices: [damaged window, damaged wind shield, drop]}
+  trunk: {sources: {damaged-trunk: damaged hood}, choices: [damaged hood, dent, drop]}
 ```
+
+- Una clase de origen que no aparece en el YAML es un **error** (se listan todas antes de copiar nada); `--allow-unmapped` las descarta.
+- `--decision NOMBRE=OPCION` (repetible) cambia una decisión, p. ej. `--decision glass="damaged wind shield"` o `--decision scratch=drop`.
+- Si el YAML falta o es inválido la herramienta falla (ya no hay mapeo "por defecto" silencioso).
 
 ### Combinación de Datasets
 
@@ -186,20 +191,25 @@ Opciones para la fusión de datasets:
 - `--use-remapping`: Aplica remapeo de clases durante la fusión (recomendado)
 - `--train-ratio`, `--val-ratio`, `--test-ratio`: Proporciones para redistribuir las imágenes (por defecto: 0.7/0.2/0.1)
 
-Ejemplo de flujo de trabajo para combinar datasets:
+Opciones adicionales de integridad (la fusión agrupa por foto y no puede filtrar entre splits):
+- `--seed` (por defecto 0), `--split-mode {resplit,preserve}` (`preserve` respeta los splits de origen; "train gana")
+- `--phash-threshold 4`, `--ncc-min 0.95`, `--no-mirror`, `--no-stem-links`, `--no-stem-dedup`
+- `--source-names`, `--source-priority`: etiquetas de cada fuente y cuál gana si una misma foto aparece en varias
+- `--drop-emptied`: descarta las imágenes que se quedan sin cajas tras el mapeo (por defecto se mantienen como fondo)
+- `--include-unlabeled`, `--overwrite`, `--workers`
 
-1. **Preparar cada dataset por separado**:
-   ```bash
-   python datasetProcessorTool.py --input-dir dataset1 --output-dir dataset1_processed --use-remapping
-   python datasetProcessorTool.py --input-dir dataset2 --output-dir dataset2_processed --use-remapping
-   ```
+**Alimenta la fusión con las fuentes originales (sin procesar).** El mapeo se aplica durante la fusión; si se fusionan datasets ya "procesados" el mapeo queda fijado antes de poder validarlo. Ejemplo:
 
-2. **Combinar los datasets procesados**:
-   ```bash
-   python datasetProcessorTool.py --merge-datasets --input-dirs dataset1_processed dataset2_processed --output-dir data_merged
-   ```
+```bash
+python datasetProcessorTool.py --merge-datasets \
+  --input-dirs data_cardd data_cardd_roboflow_need_merge_classes data_ready \
+  --source-names cardd rf46 surya --output-dir data_merged --use-remapping --seed 42
+```
 
-Este enfoque garantiza que todos los datasets tengan una estructura y nomenclatura de clases consistente antes de fusionarlos.
+El directorio de salida debe ser nuevo (o una salida previa de esta herramienta con `--overwrite`). La fusión nunca modifica las entradas y escribe, además de `train/ valid/ test/` y `data.yaml`:
+- `splits/{train,valid,test}.txt`: el split persistido y versionable
+- `manifest.csv`: cada imagen, su grupo, su split y si se descartó (y por qué)
+- `integrity_report.json`: etiquetas normalizadas, flujo de clases, duplicados descartados, histograma de clases y fuga (debe ser 0)
 
 ## Entrenamiento de Modelos
 
