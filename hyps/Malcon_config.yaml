@@ -1,19 +1,19 @@
 multi_scale: true         # Entrenamiento multiescala
 cos_lr: true              # Scheduler coseno para la tasa de aprendizaje
-close_mosaic: 0           # Últimas N épocas sin mosaico
+close_mosaic: 0           # Últimas N épocas sin mosaico (note: the ultralytics default is 10)
 resume: false              # Reanudar entrenamiento desde el checkpoint
 amp: true                  # Automatic Mixed Precision (AMP)
 fraction: 1.0              # Fracción del dataset a usar
 profile: false             # Perfilado de ONNX/TensorRT
 freeze: null               # Capas a congelar
-lr0: 0.00001                  # Learning rate inicial
+lr0: 0.00001                  # Learning rate inicial (note: ignored while optimizer=auto, the trainer picks its own lr)
 lrf: 0.01                  # Learning rate final
 momentum: 0.937            # Momento
 weight_decay: 0.0005       # Decaimiento de pesos (L2 regularization)
 warmup_epochs: 3.0         # Épocas de calentamiento
 warmup_momentum: 0.8       # Momento durante el calentamiento
 warmup_bias_lr: 0.1        # LR de sesgo en el calentamiento
-box: 0.05                   # Pérdida de la caja
+box: 7.5                    # Pérdida de la caja. ultralytics v8/11 default; 0.05 was the YOLOv5 loss scale and cut recall 0.734->0.574 on best_20250429
 cls: 0.5                   # Pérdida de clasificación
 dfl: 1.5                   # Pérdida DFL
 pose: 12.0                 # Pérdida de pose
@@ -21,7 +21,7 @@ kobj: 2.0                  # Pérdida de keypoint objectness
 nbs: 64                    # Batch size nominal para normalización de pérdida
 overlap_mask: true         # Máscaras solapadas
 mask_ratio: 4              # Ratio de reducción de máscara
-dropout: 0.3               # Tasa de abandono (dropout)
+dropout: 0.3               # Tasa de abandono (dropout) (note: only applies to classify tasks, no effect on detect)
 
 # Augmentations
 hsv_h: 0.015     # Hue augmentation (color)
