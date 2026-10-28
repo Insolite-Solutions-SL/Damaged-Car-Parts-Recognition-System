@@ -129,7 +129,8 @@ def test_merge_datasets_normalises_labels(tmp_path, use_remapping):
         write_data_yaml(root, SRC_NAMES)
         write_item(root, "train", f"img{k}.jpg", photo(10 + k), MIXED_LINES)
     out = str(tmp_path / "merged")
-    dpt.merge_datasets([a, b], out, MAPPING, TARGETS, None, use_remapping)
+    mapping, targets = dpt.load_mapping_config(dpt.DEFAULT_CONFIG_PATH)
+    dpt.merge_datasets([a, b], out, mapping, targets, None, use_remapping)
     labels = label_files(out)
     assert labels
     for label in labels:
