@@ -29,6 +29,8 @@ import random
 from tqdm import tqdm
 from collections import defaultdict, Counter
 
+import dataset_integrity as di
+
 # Caminos por defecto
 DEFAULT_CONFIG_PATH = 'configs/extended_mapping.yaml'
 
@@ -57,6 +59,85 @@ DEFAULT_CLASS_MAPPING = {
     "bumper_damage": "damaged bumper",
     "windshield_damage": "damaged wind shield",
 }
+
+def new_label_stats():
+    """Counters shared by every label-processing path (they end up in the integrity report)."""
+    return {
+        'box_lines': 0,
+        'polygon_converted': 0,
+        'mixed_files': 0,
+        'malformed_dropped': 0,
+        'zero_area_dropped': 0,
+        'class_out_of_range_dropped': 0,
+        'class_flow': Counter(),    # (source_class, target_class | None) -> instances
+        'class_counts': Counter(),  # target_class -> instances kept
+    }
+
+
+def read_label_lines(path):
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        return f.read().splitlines()
+
+
+def write_label_lines(path, lines):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + ('\n' if lines else ''))
+
+
+def remap_label_lines(lines, src_names, resolved, targets, stats):
+    """Normalise and remap the lines of one YOLO label file.
+
+    Every output line is a 5-token box: polygons are converted to their bounding box, so mixed
+    box+polygon files can no longer be misparsed by ultralytics. Malformed and zero-area lines,
+    classes outside the source's class list and classes mapped to ``None`` (not damage) or to an
+    unknown name are dropped and counted in ``stats``.
+
+    Args:
+        lines: label file lines.
+        src_names: class names of the source dataset (``None``/empty: ids are already indices
+            into ``targets``).
+        resolved: source class name -> target class name or ``None`` (drop). ``None`` means no
+            remapping: class ids are kept as they are.
+        targets: ordered target class names.
+        stats: dict from ``new_label_stats``.
+    """
+    boxes, st = di.normalize_label_lines(lines)
+    stats['box_lines'] += st['box']
+    stats['polygon_converted'] += st['polygon_converted']
+    stats['mixed_files'] += st['mixed_file']
+    stats['malformed_dropped'] += st['malformed']
+    stats['zero_area_dropped'] += st['zero_area']
+    targets = list(targets or [])
+    out = []
+    for cls, cx, cy, w, h in boxes:
+        if resolved is None:
+            limit = len(src_names) if src_names else (len(targets) if targets else None)
+            if limit is not None and cls >= limit:
+                stats['class_out_of_range_dropped'] += 1
+                continue
+            name = src_names[cls] if src_names else (targets[cls] if targets else f'class_{cls}')
+            new_id, target_name = cls, name
+        elif src_names:
+            if cls >= len(src_names):
+                stats['class_out_of_range_dropped'] += 1
+                continue
+            name = src_names[cls]
+            mapped = resolved.get(name, name)
+            if mapped is None or mapped not in targets:
+                stats['class_flow'][(name, None)] += 1
+                continue
+            new_id, target_name = targets.index(mapped), mapped
+        else:
+            if cls >= len(targets):
+                stats['class_out_of_range_dropped'] += 1
+                continue
+            name = targets[cls]
+            new_id, target_name = cls, name
+        stats['class_flow'][(name, target_name)] += 1
+        stats['class_counts'][target_name] += 1
+        out.append(di.format_yolo_box((new_id, cx, cy, w, h)))
+    return out
+
 
 def convert_bbox_coco_to_yolo(img_width, img_height, bbox):
     """
@@ -730,6 +811,7 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
         'splits': {'train': 0, 'valid': 0, 'test': 0}
     }
     
+    label_stats = new_label_stats()
     print("Iniciando la fusión de datasets...")
     
     # Recopilar todas las imágenes y etiquetas
@@ -805,69 +887,19 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
         # Copiar imagen
         shutil.copy2(img_path, img_dest)
         
-        # Procesar etiqueta
-        if use_remapping and class_mapping and orig_classes:
-            # Leer etiqueta original
-            with open(label_path, 'r') as f:
-                lines = f.readlines()
-            
-            remapped_lines = []
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                    try:
-                        class_id = int(parts[0])
-                        
-                        # Remapear clase si está dentro del rango de clases original
-                        if class_id < len(orig_classes):
-                            class_name = orig_classes[class_id]
-                            mapped_name = class_mapping.get(class_name, class_name)
-                            
-                            if mapped_name in target_classes:
-                                new_class_id = target_classes.index(mapped_name)
-                                parts[0] = str(new_class_id)
-                                remapped_lines.append(' '.join(parts) + '\n')
-                                stats['class_counts'][mapped_name] += 1
-                                stats['total_annotations'] += 1
-                            else:
-                                # Ignorar clases que no están en nuestro target
-                                continue
-                        else:
-                            # Si está fuera del rango, mantener la clase tal cual
-                            remapped_lines.append(line)
-                            stats['class_counts'][f"class_{class_id}"] += 1
-                            stats['total_annotations'] += 1
-                    
-                    except ValueError:
-                        continue
-            
-            # Guardar etiqueta remapeada
-            with open(label_dest, 'w') as f:
-                f.writelines(remapped_lines)
-        else:
-            # Copiar etiqueta sin remapear
-            shutil.copy2(label_path, label_dest)
-            
-            # Contar clases aunque no remapeemos
-            with open(label_path, 'r') as f:
-                lines = f.readlines()
-            
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 5:
-                    try:
-                        class_id = int(parts[0])
-                        class_name = f"class_{class_id}"
-                        if orig_classes and class_id < len(orig_classes):
-                            class_name = orig_classes[class_id]
-                        stats['class_counts'][class_name] += 1
-                        stats['total_annotations'] += 1
-                    except ValueError:
-                        continue
+        # Normalise labels: always 5-token boxes (polygons become their bounding box)
+        resolved = class_mapping if (use_remapping and class_mapping and orig_classes) else None
+        out_lines = remap_label_lines(read_label_lines(label_path), orig_classes, resolved, target_classes, label_stats)
+        write_label_lines(label_dest, out_lines)
+        stats['total_annotations'] += len(out_lines)
         
         stats['total_images'] += 1
         stats['splits'][split] += 1
     
+    for cls_name, count in label_stats['class_counts'].items():
+        stats['class_counts'][cls_name] += count
+    stats['labels'] = label_stats
+
     # Crear archivo data.yaml
     yaml_content = {
         'train': './train/images',
@@ -944,10 +976,12 @@ def process_yolo_dataset(input_dir, output_dir, split, current_classes, class_ma
     os.makedirs(dst_lbl_dir, exist_ok=True)
     
     # Estadísticas
+    label_stats = new_label_stats()
     stats = {
         'total_images': 0,
         'total_annotations': 0,
-        'class_counts': defaultdict(int)
+        'class_counts': label_stats['class_counts'],
+        'labels': label_stats,
     }
     
     # Procesar cada imagen
@@ -963,48 +997,13 @@ def process_yolo_dataset(input_dir, output_dir, split, current_classes, class_ma
         dst_img_path = os.path.join(dst_img_dir, img_file)
         shutil.copy2(img_path, dst_img_path)
         
-        # Si existe la etiqueta, procesarla
+        # Normalise labels: always 5-token boxes (polygons become their bounding box)
+        dst_label_path = os.path.join(dst_lbl_dir, label_file)
         if os.path.exists(label_path):
-            # Leer el archivo de etiquetas
-            with open(label_path, 'r') as f:
-                lines = f.readlines()
-            
-            remapped_lines = []
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                    try:
-                        class_id = int(parts[0])
-                        # Obtener nombre original y mapear a clase objetivo
-                        if current_classes and class_id < len(current_classes):
-                            class_name = current_classes[class_id]
-                            mapped_name = class_mapping.get(class_name, class_name)
-                            
-                            if mapped_name in target_classes:
-                                new_class_id = target_classes.index(mapped_name)
-                                parts[0] = str(new_class_id)
-                                remapped_lines.append(' '.join(parts) + '\n')
-                                stats['class_counts'][mapped_name] += 1
-                            else:
-                                # Ignorar clases que no están en nuestro target
-                                continue
-                        else:
-                            # Si no tenemos nombres para las clases originales, mantener el ID tal cual
-                            remapped_lines.append(line)
-                            stats['class_counts'][f"class_{class_id}"] += 1
-                    
-                    except ValueError:
-                        continue
-            
-            # Guardar anotaciones remapeadas
-            dst_label_path = os.path.join(dst_lbl_dir, label_file)
-            with open(dst_label_path, 'w') as f:
-                f.write('\n'.join(remapped_lines))
+            write_label_lines(dst_label_path, remap_label_lines(
+                read_label_lines(label_path), current_classes, class_mapping or None, target_classes, label_stats))
         else:
-            # Copiar etiqueta vacía
-            dst_label_path = os.path.join(dst_lbl_dir, label_file)
-            with open(dst_label_path, 'w') as f:
-                pass
+            write_label_lines(dst_label_path, [])
         
         stats['total_images'] += 1
     
@@ -1152,7 +1151,10 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
         os.makedirs(os.path.join(output_dir, split, 'labels'), exist_ok=True)
     
     total_images = 0
-    class_counts = Counter()
+    label_stats = new_label_stats()
+    class_counts = label_stats['class_counts']
+    src_classes = structure_info.get('structure', {}).get('classes')
+    resolved_mapping = class_mapping or None
     
     # Si no tenemos clases objetivo y tenemos información de clases en el dataset, usarlas
     if target_classes is None and 'classes' in structure_info.get('structure', {}):
@@ -1219,66 +1221,9 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
             # Copiar imagen
             shutil.copy2(img_path, img_dest)
             
-            # Si queremos remapear las clases al copiar
-            if class_mapping and os.path.exists(label_path):
-                # Leer el archivo de etiquetas
-                with open(label_path, 'r') as f:
-                    lines = f.readlines()
-                
-                remapped_lines = []
-                for line in lines:
-                    parts = line.strip().split()
-                    if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                        try:
-                            class_id = int(parts[0])
-                            # Si tenemos información de clases en el dataset
-                            if structure_info.get('structure', {}).get('classes') and class_id < len(structure_info['structure']['classes']):
-                                class_name = structure_info['structure']['classes'][class_id]
-                                mapped_name = class_mapping.get(class_name, class_name)
-                                
-                                if mapped_name in target_classes:
-                                    new_class_id = target_classes.index(mapped_name)
-                                    parts[0] = str(new_class_id)
-                                    remapped_lines.append(' '.join(parts) + '\n')
-                                    class_counts[mapped_name] += 1
-                                else:
-                                    # Ignorar clases que no están en nuestro target
-                                    continue
-                            else:
-                                # No tenemos información de clases, mantener el ID y contar genéricamente
-                                mapped_name = f"class_{class_id}"
-                                if class_id < len(target_classes):
-                                    mapped_name = target_classes[class_id]
-                                class_counts[mapped_name] += 1
-                                remapped_lines.append(line)
-                        except ValueError:
-                            continue
-                
-                # Guardar anotaciones remapeadas
-                with open(label_dest, 'w') as f:
-                    f.writelines(remapped_lines)
-            else:
-                # Copiar etiqueta sin modificar
-                shutil.copy2(label_path, label_dest)
-                
-                # Contar las clases en el archivo copiado aunque no las remapeemos
-                with open(label_path, 'r') as f:
-                    lines = f.readlines()
-                
-                for line in lines:
-                    parts = line.strip().split()
-                    if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                        try:
-                            class_id = int(parts[0])
-                            # Usar nombre de clase si está dentro del rango, o "class_X" si no
-                            if class_id < len(target_classes):
-                                class_name = target_classes[class_id]
-                            else:
-                                class_name = f"class_{class_id}"
-                            
-                            class_counts[class_name] += 1
-                        except ValueError:
-                            continue
+            # Normalise labels: always 5-token boxes (polygons become their bounding box)
+            write_label_lines(label_dest, remap_label_lines(
+                read_label_lines(label_path), src_classes, resolved_mapping, target_classes, label_stats))
             
             total_images += 1
     
@@ -1373,63 +1318,12 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                         # Copiar imagen
                         shutil.copy2(img_path, img_dest)
                         
-                        # Si existe la etiqueta, procesarla
+                        # Normalise labels: always 5-token boxes (polygons become their bounding box)
                         if os.path.exists(label_path):
-                            # Similar al procesamiento de etiquetas anterior, aplicando remapeo si es necesario
-                            if class_mapping:
-                                with open(label_path, 'r') as f:
-                                    lines = f.readlines()
-                                
-                                remapped_lines = []
-                                for line in lines:
-                                    parts = line.strip().split()
-                                    if len(parts) >= 5:
-                                        try:
-                                            class_id = int(parts[0])
-                                            if structure_info.get('structure', {}).get('classes') and class_id < len(structure_info['structure']['classes']):
-                                                class_name = structure_info['structure']['classes'][class_id]
-                                                mapped_name = class_mapping.get(class_name, class_name)
-                                                
-                                                if mapped_name in target_classes:
-                                                    new_class_id = target_classes.index(mapped_name)
-                                                    parts[0] = str(new_class_id)
-                                                    remapped_lines.append(' '.join(parts) + '\n')
-                                                    class_counts[mapped_name] += 1
-                                                else:
-                                                    # Ignorar clases que no están en nuestro target
-                                                    continue
-                                            else:
-                                                remapped_lines.append(line)
-                                                class_counts[f"class_{class_id}"] += 1
-                                        except ValueError:
-                                            continue
-                                
-                                with open(label_dest, 'w') as f:
-                                    f.writelines(remapped_lines)
-                            else:
-                                shutil.copy2(label_path, label_dest)
-                                # Contar las clases en el archivo copiado aunque no las remapeemos
-                                with open(label_path, 'r') as f:
-                                    lines = f.readlines()
-                                
-                                for line in lines:
-                                    parts = line.strip().split()
-                                    if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                                        try:
-                                            class_id = int(parts[0])
-                                            # Usar nombre de clase si está dentro del rango, o "class_X" si no
-                                            if class_id < len(target_classes):
-                                                class_name = target_classes[class_id]
-                                            else:
-                                                class_name = f"class_{class_id}"
-                                            
-                                            class_counts[class_name] += 1
-                                        except ValueError:
-                                            continue
+                            write_label_lines(label_dest, remap_label_lines(
+                                read_label_lines(label_path), src_classes, resolved_mapping, target_classes, label_stats))
                         else:
-                            # Crear archivo vacío
-                            with open(label_dest, 'w') as f:
-                                pass
+                            write_label_lines(label_dest, [])
                         
                         total_images += 1
         
@@ -1479,63 +1373,12 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                     # Copiar imagen
                     shutil.copy2(img_path, img_dest)
                     
-                    # Si existe la etiqueta, procesarla
+                    # Normalise labels: always 5-token boxes (polygons become their bounding box)
                     if os.path.exists(label_path):
-                        # Similar al procesamiento de etiquetas de arriba, aplicando remapeo si es necesario
-                        if class_mapping:
-                            with open(label_path, 'r') as f:
-                                lines = f.readlines()
-                            
-                            remapped_lines = []
-                            for line in lines:
-                                parts = line.strip().split()
-                                if len(parts) >= 5:
-                                    try:
-                                        class_id = int(parts[0])
-                                        if structure_info.get('structure', {}).get('classes') and class_id < len(structure_info['structure']['classes']):
-                                            class_name = structure_info['structure']['classes'][class_id]
-                                            mapped_name = class_mapping.get(class_name, class_name)
-                                            
-                                            if mapped_name in target_classes:
-                                                new_class_id = target_classes.index(mapped_name)
-                                                parts[0] = str(new_class_id)
-                                                remapped_lines.append(' '.join(parts) + '\n')
-                                                class_counts[mapped_name] += 1
-                                            else:
-                                                # Ignorar clases que no están en nuestro target
-                                                continue
-                                        else:
-                                            remapped_lines.append(line)
-                                            class_counts[f"class_{class_id}"] += 1
-                                    except ValueError:
-                                        continue
-                            
-                            with open(label_dest, 'w') as f:
-                                f.writelines(remapped_lines)
-                        else:
-                            shutil.copy2(label_path, label_dest)
-                            # Contar las clases en el archivo copiado aunque no las remapeemos
-                            with open(label_path, 'r') as f:
-                                lines = f.readlines()
-                            
-                            for line in lines:
-                                parts = line.strip().split()
-                                if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                                    try:
-                                        class_id = int(parts[0])
-                                        # Usar nombre de clase si está dentro del rango, o "class_X" si no
-                                        if class_id < len(target_classes):
-                                            class_name = target_classes[class_id]
-                                        else:
-                                            class_name = f"class_{class_id}"
-                                        
-                                        class_counts[class_name] += 1
-                                    except ValueError:
-                                        continue
+                        write_label_lines(label_dest, remap_label_lines(
+                            read_label_lines(label_path), src_classes, resolved_mapping, target_classes, label_stats))
                     else:
-                        # Crear archivo vacío
-                        with open(label_dest, 'w') as f:
-                            pass
+                        write_label_lines(label_dest, [])
                     
                     total_images += 1
     
@@ -1557,7 +1400,7 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
     for cls, count in sorted(class_counts.items(), key=lambda x: x[1], reverse=True):
         print(f"- {cls}: {count}")
     
-    return {'total_images': total_images, 'class_counts': class_counts}
+    return {'total_images': total_images, 'class_counts': class_counts, 'labels': label_stats}
 
 def main():
     parser = argparse.ArgumentParser(description="Dataset Processor Tool - Conversión y procesamiento avanzado de datasets")
