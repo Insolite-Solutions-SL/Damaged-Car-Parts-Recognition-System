@@ -31,34 +31,19 @@ from collections import defaultdict, Counter
 
 import dataset_integrity as di
 
-# Caminos por defecto
-DEFAULT_CONFIG_PATH = 'configs/extended_mapping.yaml'
+# Default config, resolved from this file so that it does not depend on the working directory.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'configs', 'extended_mapping.yaml')
 
-# Esta es la configuración mínima por defecto que se utilizará solo si no se encuentra el archivo de configuración
-# La configuración principal debe estar en el archivo YAML
+# Fallback target classes for the legacy single-dataset helpers when the caller passes none.
+# The authoritative list (names AND order) lives in configs/extended_mapping.yaml.
 DEFAULT_TARGET_CLASSES = [
     "damaged door", "damaged window", "damaged headlight",
     "damaged mirror", "dent", "damaged hood",
     "damaged bumper", "damaged wind shield"
 ]
 
-# Mapeo mínimo por defecto (solo se usa si no hay archivo de configuración)
-DEFAULT_CLASS_MAPPING = {
-    "scratch": "dent",
-    "crack": "damaged window",
-    "collapse": "damaged door",
-    "breakage": "damaged bumper",
-    "depression": "dent",
-    "part_off": "damaged bumper",
-    "damage": "dent",
-    "door_damage": "damaged door",
-    "window_damage": "damaged window",
-    "light_damage": "damaged headlight",
-    "mirror_damage": "damaged mirror",
-    "hood_damage": "damaged hood",
-    "bumper_damage": "damaged bumper",
-    "windshield_damage": "damaged wind shield",
-}
+DROP = 'drop'  # literal used in the mapping config for "do not learn this class"
+
 
 def new_label_stats():
     """Counters shared by every label-processing path (they end up in the integrity report)."""
@@ -183,6 +168,8 @@ def get_class_id(category_id, categories, class_mapping, target_classes, allow_n
     
     # Usar mapeo personalizado para convertir a nuestras clases
     mapped_class = class_mapping.get(category_name, category_name)
+    if mapped_class is None:
+        return None  # explicitly dropped (not damage)
     
     # Si la clase mapeada está en nuestras clases objetivo, usarla
     if mapped_class in target_classes:
@@ -196,35 +183,126 @@ def get_class_id(category_id, categories, class_mapping, target_classes, allow_n
         
     return None  # Ignorar esta anotación
 
-def load_mapping_config(config_path):
+def validate_mapping_config(cfg):
+    """Check the structure of a mapping config; raise ``ValueError`` on the first inconsistency.
+
+    * ``target_classes`` is a non-empty list of unique names;
+    * every target is in ``target_classes`` or is the literal ``drop``;
+    * a source class appears in only one of ``class_mapping``, ``drop_classes`` and
+      ``decisions.*.sources``;
+    * every decision choice, and every per-source default, is a target or ``drop``.
     """
-    Carga la configuración de mapeo desde un archivo YAML.
-    
+    targets = cfg.get('target_classes')
+    if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
+        raise ValueError("target_classes must be a non-empty list of unique names")
+    allowed = set(targets) | {DROP}
+    class_mapping = cfg.get('class_mapping') or {}
+    drop_classes = cfg.get('drop_classes') or []
+    decisions = cfg.get('decisions') or {}
+
+    seen = {}
+
+    def claim(source, where):
+        if source in seen:
+            raise ValueError(
+                f"source class {source!r} is listed in more than one place ({seen[source]} and {where})")
+        seen[source] = where
+
+    for source, target in class_mapping.items():
+        claim(source, 'class_mapping')
+        if target not in allowed:
+            raise ValueError(f"class_mapping: target {target!r} of {source!r} is not a target class or 'drop'")
+    for source in drop_classes:
+        claim(source, 'drop_classes')
+    for name, decision in decisions.items():
+        choices = decision.get('choices') or []
+        bad = [c for c in choices if c not in allowed]
+        if not choices or bad:
+            raise ValueError(f"decision {name!r}: choice(s) {bad or choices!r} are not target classes or 'drop'")
+        for source, default in (decision.get('sources') or {}).items():
+            claim(source, f"decisions.{name}")
+            if default not in choices:
+                raise ValueError(
+                    f"decision {name!r}: default {default!r} of {source!r} is not one of its choices {choices}")
+
+
+def parse_decisions(pairs):
+    """Turn ``['glass=damaged wind shield', 'scratch=drop']`` into a dict."""
+    out = {}
+    for pair in pairs or []:
+        name, sep, choice = pair.partition('=')
+        if not sep or not name.strip() or not choice.strip():
+            raise ValueError(f"invalid --decision {pair!r}; expected NAME=CHOICE")
+        out[name.strip()] = choice.strip()
+    return out
+
+
+def load_mapping_config(config_path, decisions=None):
+    """Load the mapping config and resolve it.
+
     Args:
-        config_path (str): Ruta al archivo de configuración
-        
+        config_path: YAML file (see ``configs/extended_mapping.yaml``). A missing or malformed
+            file raises: there is no silent fallback mapping.
+        decisions: optional ``{decision_name: choice}`` overrides. A choice applies to every
+            source of that decision; without an override each source keeps its default.
+
     Returns:
-        tuple: (class_mapping, target_classes)
+        tuple: ``(resolved_mapping, target_classes)``. ``resolved_mapping`` maps a source class
+        name to a target class name, or to ``None`` when the class must be dropped (intact
+        parts, tyres and every ``drop`` choice).
     """
-    if not os.path.exists(config_path):
-        print(f"Archivo de configuración no encontrado: {config_path}")
-        print("Usando configuración por defecto.")
-        return DEFAULT_CLASS_MAPPING, DEFAULT_TARGET_CLASSES
-    
-    try:
-        with open(config_path, 'r') as f:
-            config = yaml.safe_load(f)
-        
-        class_mapping = config.get('class_mapping', DEFAULT_CLASS_MAPPING)
-        target_classes = config.get('target_classes', DEFAULT_TARGET_CLASSES)
-        
-        print(f"Configuración cargada de {config_path}")
-        return class_mapping, target_classes
-    
-    except Exception as e:
-        print(f"Error al cargar configuración: {e}")
-        print("Usando configuración por defecto.")
-        return DEFAULT_CLASS_MAPPING, DEFAULT_TARGET_CLASSES
+    with open(config_path, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_path}: expected a YAML mapping")
+    validate_mapping_config(config)
+
+    decisions = dict(decisions or {})
+    known = config.get('decisions') or {}
+    for name, choice in decisions.items():
+        if name not in known:
+            raise ValueError(f"unknown decision {name!r}; available: {sorted(known)}")
+        if choice not in known[name]['choices']:
+            raise ValueError(
+                f"{choice!r} is not a valid choice for decision {name!r}; choose from {known[name]['choices']}")
+
+    resolved = dict(config.get('class_mapping') or {})
+    for source in config.get('drop_classes') or []:
+        resolved[source] = None
+    for name, decision in known.items():
+        for source, default in (decision.get('sources') or {}).items():
+            choice = decisions.get(name, default)
+            resolved[source] = None if choice == DROP else choice
+    return resolved, list(config['target_classes'])
+
+
+def unknown_source_classes(names, resolved, targets):
+    """Source class names that the mapping does not mention (in input order).
+
+    A name that is already a target class is accepted as is (an already-unified dataset).
+    """
+    return [n for n in names if n not in resolved and n not in targets]
+
+
+def check_source_classes(sources, resolved, targets, allow_unmapped=False):
+    """Fail, listing every unknown name of every source, before anything is written.
+
+    Args:
+        sources: ``{source_tag: [class names]}``.
+        allow_unmapped: only warn; unknown classes are then dropped like ``drop`` classes.
+    """
+    problems = {tag: unknown_source_classes(names, resolved, targets) for tag, names in sources.items()}
+    problems = {tag: names for tag, names in problems.items() if names}
+    if not problems:
+        return
+    detail = '; '.join(f"{tag}: {names}" for tag, names in problems.items())
+    if allow_unmapped:
+        print(f"WARNING: unmapped source classes will be dropped ({detail})")
+        return
+    raise ValueError(
+        f"unmapped source classes ({detail}). Add them to configs/extended_mapping.yaml "
+        "(class_mapping or drop_classes) or pass --allow-unmapped to drop them.")
+
 
 def convert_dataset(coco_dir, output_dir, class_mapping, target_classes, split_config=None, allow_new_classes=False, include_empty=False):
     """
@@ -1409,6 +1487,10 @@ def main():
     parser.add_argument('--input-dir', type=str, help='Directorio de entrada con el dataset original')
     parser.add_argument('--output-dir', type=str, required=True, help='Directorio de salida para guardar el dataset procesado')
     parser.add_argument('--config', type=str, default=DEFAULT_CONFIG_PATH, help='Archivo de configuración YAML con el mapeo de clases')
+    parser.add_argument('--decision', action='append', default=[], metavar='NAME=CHOICE',
+                        help='Override a taxonomy decision of the config (repeatable), e.g. --decision scratch=drop')
+    parser.add_argument('--allow-unmapped', action='store_true',
+                        help='Drop source classes that the mapping does not list instead of failing')
     
     # Opciones de procesamiento
     parser.add_argument('--input-format', type=str, choices=['auto', 'coco', 'yolo', 'raw'], default='auto', help='Formato del dataset de entrada')
@@ -1426,8 +1508,11 @@ def main():
     
     args = parser.parse_args()
     
-    # Cargar configuración de mapeo de clases
-    class_mapping, target_classes = load_mapping_config(args.config)
+    # Load the class mapping (errors out on a missing/invalid config or an invalid --decision)
+    try:
+        class_mapping, target_classes = load_mapping_config(args.config, parse_decisions(args.decision))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
     
     if args.use_remapping:
         print(f"Mapeo de clases cargado desde: {args.config}")
@@ -1453,6 +1538,17 @@ def main():
                 print(f"Error: El directorio {input_dir} no existe.")
                 return
         
+        if args.use_remapping:
+            source_classes = {}
+            for input_dir in args.input_dirs:
+                with open(os.path.join(input_dir, 'data.yaml'), 'r') as f:
+                    names = yaml.safe_load(f)['names']
+                source_classes[input_dir] = list(names.values()) if isinstance(names, dict) else list(names)
+            try:
+                check_source_classes(source_classes, class_mapping, target_classes, args.allow_unmapped)
+            except ValueError as exc:
+                parser.error(str(exc))
+
         print(f"Iniciando fusión de {len(args.input_dirs)} datasets...")
         for i, input_dir in enumerate(args.input_dirs):
             print(f"Dataset {i+1}: {input_dir}")
