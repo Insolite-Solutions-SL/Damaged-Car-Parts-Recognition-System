@@ -425,7 +425,8 @@ def test_integrity_config_round_trips_to_dict():
     cfg = di.IntegrityConfig(seed=3, ratios=(0.8, 0.15, 0.05), source_priority=["a", "b"])
     d = cfg.to_dict()
     assert d["seed"] == 3 and d["ratios"] == [0.8, 0.15, 0.05] and d["phash_threshold"] == 4
-    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12 and d["orb_max_group"] == 500 and d["orb_rel_strength"] == 0.6
+    assert di.__version__ == "1.2.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12 and d["orb_rel_strength"] == 0.6
+    assert d["max_group_size"] == 500 and d["family_rules"] == [] and "orb_max_group" not in d
 
 
 # --------------------------------------------------------------------------- ORB link stage
@@ -501,21 +502,18 @@ def test_orb_link_groups_crops_watermarks_recolours_and_mirrored_crops_but_never
     assert off.stats["orb"] == {"enabled": False}
 
 
-def test_orb_links_cannot_build_a_group_larger_than_the_cap(tmp_path):
+def test_orb_links_are_never_cut_by_a_size_cap(tmp_path):
+    """A linked family stays one group however large (oversize groups are handled by assign_splits)."""
     base = rich_photo(4)
     boxes = [(0, 0, 320, 240), (10, 8, 310, 232), (20, 16, 300, 224), (30, 24, 290, 216),
              (40, 30, 280, 210), (50, 38, 270, 202), (14, 40, 300, 230), (30, 10, 292, 190)]
     specs = [("A", "train", f"v{k}.png", crop_zoom(base, box)) for k, box in enumerate(boxes)]
     specs += [("A", "train", f"other{k}.png", rich_photo(70 + k)) for k in range(3)]
     items = real_items(tmp_path, specs)
-    free = di.build_groups(items, di.IntegrityConfig(orb_max_group=30))
+    g = di.build_groups(items, di.IntegrityConfig(max_group_size=3))  # the threshold does not touch grouping
     family = [i for i, it in enumerate(items) if it.filename.startswith("v")]
-    assert len({free.group_of[i] for i in family}) == 1  # one family, one group
-    capped = di.build_groups(items, di.IntegrityConfig(orb_max_group=3))
-    sizes = Counter(capped.group_of)
-    assert max(sizes.values()) <= 3 and capped.stats["orb"]["skipped_group_cap"] > 0
-    assert all(capped.keep)  # the cap only limits grouping, nothing is dropped
-    assert free.stats["orb"]["applied"] >= 1 and free.stats["orb"]["skipped_group_cap"] == 0
+    assert len({g.group_of[i] for i in family}) == 1 and all(g.keep)
+    assert g.stats["orb"]["applied"] >= 1 and "skipped_group_cap" not in g.stats["orb"]
 
 
 def test_relative_strength_filter_drops_weak_scene_links_but_keeps_a_crop_of_its_best_match():
@@ -664,3 +662,107 @@ def test_layout_ambiguous_split_folders_are_rejected(tmp_path):
     tiny(tmp_path / "val" / "images" / "b.jpg")
     with pytest.raises(ValueError, match="ambiguous"):
         di.discover_yolo_layout(str(tmp_path))
+
+
+# --------------------------------------------------------------------------- round 3: families, oversize groups, mixed groups
+
+
+def named(source, name, k, photo=None):
+    return fake(source, "train", name, k if photo is None else photo)
+
+
+FAMILY = (("*", r"^xemay", "xemay"),)
+
+
+def test_a_family_rule_makes_the_whole_family_one_group_without_dropping_anything():
+    items = [named("A", f"xemay{k}_jpg.rf.aa{k:02x}.jpg", k) for k in range(6)]          # unrelated pixels, one camera
+    items += [named("A", f"other{k}.jpg", 100 + k) for k in range(4)]
+    items += [named("B", f"xemayb{k}.jpg", 200 + k) for k in range(3)]                   # another source: its own family
+    g = di.build_groups(items, di.IntegrityConfig(orb_link=False, family_rules=FAMILY))
+    a_fam = {g.group_of[i] for i in range(6)}
+    b_fam = {g.group_of[i] for i in range(10, 13)}
+    assert len(a_fam) == 1 and len(b_fam) == 1 and a_fam != b_fam
+    assert len({g.group_of[i] for i in range(6, 10)}) == 4                                # the rest is untouched
+    assert all(g.keep) and g.stats["families"] == {"A:xemay": 6, "B:xemay": 3}
+    off = di.build_groups(items, di.IntegrityConfig(orb_link=False))
+    assert len({off.group_of[i] for i in range(6)}) > 1 and off.stats["families"] == {}
+
+
+def test_family_rule_scoped_to_a_source_and_first_match_wins():
+    items = [named("A", f"cam{k}.jpg", k) for k in range(3)] + [named("B", f"cam{k}.jpg", 50 + k) for k in range(3)]
+    rules = (("A", r"^cam", "first"), ("*", r"^cam", "second"))
+    g = di.build_groups(items, di.IntegrityConfig(orb_link=False, family_rules=rules))
+    assert g.stats["families"] == {"A:first": 3, "B:second": 3}
+    assert g.group_of[0] == g.group_of[2] != g.group_of[3]
+
+
+def test_a_named_family_group_splits_one_rule_into_many_families():
+    rule = (("*", r"^(?P<family>IMG_\d+_MOV)-\d+", "video"),)
+    items = [named("T", f"IMG_1295_MOV-{k:04d}_jpg.rf.aa11.jpg", k) for k in range(4)]
+    items += [named("T", f"IMG_8181_MOV-{k:04d}_jpg.rf.bb22.jpg", 50 + k) for k in range(3)]
+    items += [named("T", "IMG_5000.jpg", 99)]
+    g = di.build_groups(items, di.IntegrityConfig(orb_link=False, family_rules=rule))
+    assert g.stats["families"] == {"T:video:IMG_1295_MOV": 4, "T:video:IMG_8181_MOV": 3}
+    assert len({g.group_of[i] for i in range(4)}) == 1 and len({g.group_of[i] for i in range(4, 7)}) == 1
+    assert g.group_of[0] != g.group_of[4] != g.group_of[7]
+
+
+def test_family_rules_are_case_insensitive_and_invalid_patterns_are_rejected():
+    items = [named("A", f"XeMay{k}.jpg", k) for k in range(3)]
+    g = di.build_groups(items, di.IntegrityConfig(orb_link=False, family_rules=FAMILY))
+    assert len({g.group_of[i] for i in range(3)}) == 1
+    with pytest.raises(ValueError, match="family rule"):
+        di.build_groups(items, di.IntegrityConfig(orb_link=False, family_rules=(("*", "([", "bad"),)))
+
+
+def test_family_members_are_left_out_of_the_orb_stage():
+    items = [named("A", f"xemay{k}.jpg", k) for k in range(5)] + [named("A", f"o{k}.jpg", 40 + k) for k in range(3)]
+    on = di.build_groups(items, di.IntegrityConfig(family_rules=FAMILY))
+    assert on.stats["orb"]["images"] == 3  # only the non-family images are described
+
+
+def test_parse_family_rule():
+    assert di.parse_family_rule("xemay=^xemay") == ("*", "^xemay", "xemay")
+    assert di.parse_family_rule("lpr4:cam=^cam\\d+") == ("lpr4", "^cam\\d+", "cam")
+    assert di.parse_family_rule("all=.*", whole_source="cam1") == ("cam1", ".*", "all")
+    for bad in ("nopattern", "=x", "a="):
+        with pytest.raises(ValueError):
+            di.parse_family_rule(bad)
+
+
+def test_oversize_groups_go_whole_to_train_and_are_reported():
+    items = [named("S", f"big{k}.jpg", 7, ) for k in range(12)]                          # one 12-image group (identical hashes)
+    items += [named("S", f"s{k}.jpg", 100 + k) for k in range(60)]
+    cfg = di.IntegrityConfig(orb_link=False)
+    g = di.build_groups(items, cfg)
+    for seed in range(8):
+        out = di.assign_splits(items, g, "resplit", (0.5, 0.3, 0.2), seed, max_group_size=10)
+        assert {out[i] for i in range(12)} == {"train"}
+    free = {di.assign_splits(items, g, "resplit", (0.5, 0.3, 0.2), seed)[0] for seed in range(8)}
+    assert free != {"train"}  # without the threshold the group lands wherever the deficits say
+    rep = di.oversize_report(items, g, 10)
+    assert rep["groups"] == 1 and rep["images"] == 12 and rep["threshold"] == 10 and rep["largest"] == [12]
+    assert di.oversize_report(items, g, 0)["groups"] == 0 and di.oversize_report(items, g, None)["groups"] == 0
+
+
+def test_oversize_groups_never_break_and_count_towards_train():
+    items = [named("S", f"big{k}.jpg", 7) for k in range(30)] + [named("S", f"s{k}.jpg", 100 + k) for k in range(70)]
+    g = di.build_groups(items, di.IntegrityConfig(orb_link=False))
+    out = di.assign_splits(items, g, "resplit", (0.6, 0.2, 0.2), 1, max_group_size=20)
+    assert {out[i] for i in range(30)} == {"train"}
+    counts = Counter(out.values())
+    assert counts["train"] >= 30 and counts["valid"] > 0 and counts["test"] > 0  # the rest is still split
+    leak = di.leakage_report(items, out, di.IntegrityConfig(orb_link=False))
+    assert all(r["any"] == 0 for r in leak.values())
+
+
+def test_find_label_conflicts_at_group_level_finds_mixed_groups():
+    a, b, c = fake("S", "x", "a.jpg", 1), fake("S", "x", "b.jpg", 2), fake("S", "x", "c.jpg", 3)
+    b.phash = a.phash ^ 0b11  # close hash, unrelated pixels: grouped, but not the "same photo"
+    g = di.build_groups([a, b, c], di.IntegrityConfig(orb_link=False))
+    labels = {0: "open", 1: "closed", 2: "open"}
+    assert di.find_label_conflicts([a, b, c], g, lambda i: labels[i]) == []                 # photo level: no conflict
+    mixed = di.find_label_conflicts([a, b, c], g, lambda i: labels[i], level="group")
+    assert [m["members"] for m in mixed] == [[0, 1]] and mixed[0]["labels"] == ["closed", "open"]
+    with pytest.raises(ValueError):
+        di.find_label_conflicts([a], g, lambda i: 0, level="nope")

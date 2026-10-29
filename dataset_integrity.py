@@ -47,7 +47,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import numpy as np
 from PIL import Image
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
@@ -78,11 +78,18 @@ class IntegrityConfig:
     orb_min_inliers: int = 12  # RANSAC homography inliers to call two images the same photo
     orb_min_coverage: float = 0.02  # min fraction of a frame spanned by the inliers
     orb_rel_strength: float = 0.6  # a link must reach this fraction of the weaker endpoint's best link
-    orb_max_group: int = 500  # ORB links may not build a group larger than this (no mega-groups)
+    # families: ``(source | "*", regex, name)``; every file of a source whose name matches belongs to
+    # ONE group (fixed cameras, template families, video frames). A regex may hold a named group
+    # ``(?P<family>...)``: files then share a group per distinct value of it. Never drops a file.
+    family_rules: Tuple[Tuple[str, str, str], ...] = ()
+    # groups with more kept images than this never straddle splits: resplit puts them whole in the
+    # first split (train) and the report lists them
+    max_group_size: int = 500
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
         d["ratios"] = list(self.ratios)
+        d["family_rules"] = [list(rule) for rule in self.family_rules]
         return d
 
 
@@ -348,10 +355,14 @@ def orb_describe(args: Tuple[str, int, int]) -> Optional[Tuple[Any, ...]]:
     return (frame.shape[1], frame.shape[0], *parts)
 
 
-def _table_pairs(keys: np.ndarray, owner: np.ndarray, mirrored: np.ndarray, n: int):
-    """Pairs of different images that share a key in one table: (direct, mirror) pair codes."""
+def _table_pairs(keys: np.ndarray, owner: np.ndarray, n: int):
+    """Pairs of different images that share a key in one table: (direct, mirror) pair codes.
+
+    ``owner`` encodes ``image * 2 + mirrored`` (int32), so one array carries both.
+    """
     order = np.argsort(keys, kind="stable")
-    ks, ow, mi = keys[order], owner[order], mirrored[order]
+    ks, ow = keys[order], owner[order]
+    del order
     empty = np.zeros(0, np.int64)
     if len(ks) < 2:
         return empty, empty
@@ -359,10 +370,12 @@ def _table_pairs(keys: np.ndarray, owner: np.ndarray, mirrored: np.ndarray, n: i
     change[0] = True
     change[1:] = ks[1:] != ks[:-1]
     starts = np.nonzero(change)[0]
+    del change
     lengths = np.diff(np.append(starts, len(ks)))
-    run_id = np.repeat(np.arange(len(starts)), lengths)
+    run_id = np.repeat(np.arange(len(starts), dtype=np.int32), lengths)
     run_len = lengths[run_id]
     pos = np.nonzero((run_len >= 2) & (run_len <= _ORB_RUN_CAP))[0]
+    del run_len, lengths, starts
     direct: List[np.ndarray] = []
     mirror: List[np.ndarray] = []
     for step in range(1, _ORB_RUN_CAP):
@@ -370,13 +383,27 @@ def _table_pairs(keys: np.ndarray, owner: np.ndarray, mirrored: np.ndarray, n: i
         pos = pos[run_id[pos] == run_id[pos + step]]
         if not len(pos):
             break
-        a, b = ow[pos].astype(np.int64), ow[pos + step].astype(np.int64)
-        code = np.minimum(a, b) * n + np.maximum(a, b)
-        other_image = a != b
-        flipped = mi[pos] != mi[pos + step]
+        a, b = ow[pos], ow[pos + step]
+        img_a, img_b = (a >> 1).astype(np.int64), (b >> 1).astype(np.int64)
+        code = np.minimum(img_a, img_b) * n + np.maximum(img_a, img_b)
+        other_image = img_a != img_b
+        flipped = ((a ^ b) & 1) == 1
         direct.append(code[other_image & ~flipped])
         mirror.append(code[other_image & flipped])
     return (np.concatenate(direct) if direct else empty), (np.concatenate(mirror) if mirror else empty)
+
+
+def _add_counts(acc, codes: np.ndarray):
+    """Accumulate ``codes`` into ``acc = (sorted unique codes, counts)`` (streaming vote count)."""
+    if not len(codes):
+        return acc
+    uniq, counts = np.unique(codes, return_counts=True)
+    if acc is None:
+        return uniq, counts.astype(np.int64)
+    merged = np.concatenate([acc[0], uniq])
+    weights = np.concatenate([acc[1], counts.astype(np.int64)])
+    keys, inverse = np.unique(merged, return_inverse=True)
+    return keys, np.bincount(inverse, weights=weights).astype(np.int64)
 
 
 def _orb_candidates(descs, n, min_votes, top_k, is_linked):
@@ -386,23 +413,18 @@ def _orb_candidates(descs, n, min_votes, top_k, is_linked):
     keyed on three fixed random bytes of the 256-bit descriptor. Two images that show the same
     content share many keys, whatever the crop. Only pairs with at least ``min_votes`` shared
     keys are kept, at most ``top_k`` per image, and pairs already in one group are skipped.
+    Votes are accumulated table by table, so memory does not grow with the number of tables.
     """
     rows = [(k, d) for k, d in enumerate(descs) if d is not None and len(d[2]) + len(d[4])]
     if not rows:
         return []
-    mats, owners, flags = [], [], []
-    for k, d in rows:
-        mats.append(d[2])
-        owners.append(np.full(len(d[2]), k, np.int32))
-        flags.append(np.zeros(len(d[2]), np.int8))
-    for k, d in rows:
-        mats.append(d[4])
-        owners.append(np.full(len(d[4]), k, np.int32))
-        flags.append(np.ones(len(d[4]), np.int8))
-    desc, owner, mirrored = np.concatenate(mats), np.concatenate(owners), np.concatenate(flags)
+    desc = np.concatenate([d[2] for _, d in rows] + [d[4] for _, d in rows])
+    owner = np.concatenate(
+        [np.full(len(d[2]), 2 * k, np.int32) for k, d in rows]
+        + [np.full(len(d[4]), 2 * k + 1, np.int32) for k, d in rows]
+    )
     rng = np.random.default_rng(_ORB_SEED)
-    direct_all: List[np.ndarray] = []
-    mirror_all: List[np.ndarray] = []
+    direct_acc = mirror_acc = None
     for _ in range(_ORB_TABLES):
         cols = np.sort(rng.choice(32, 3, replace=False))
         keys = (
@@ -410,12 +432,15 @@ def _orb_candidates(descs, n, min_votes, top_k, is_linked):
             | (desc[:, cols[1]].astype(np.uint32) << 8)
             | desc[:, cols[2]].astype(np.uint32)
         )
-        d_codes, m_codes = _table_pairs(keys, owner, mirrored, n)
-        direct_all.append(d_codes)
-        mirror_all.append(m_codes)
-    d_codes, m_codes = np.concatenate(direct_all), np.concatenate(mirror_all)
-    ud, cd = np.unique(d_codes, return_counts=True)
-    um, cm = np.unique(m_codes, return_counts=True)
+        d_codes, m_codes = _table_pairs(keys, owner, n)
+        del keys
+        direct_acc = _add_counts(direct_acc, d_codes)
+        mirror_acc = _add_counts(mirror_acc, m_codes)
+        del d_codes, m_codes
+    del desc, owner
+    empty = (np.zeros(0, np.int64), np.zeros(0, np.int64))
+    ud, cd = direct_acc if direct_acc is not None else empty
+    um, cm = mirror_acc if mirror_acc is not None else empty
     codes = np.union1d(ud, um)
     votes_d = np.zeros(len(codes), np.int64)
     votes_m = np.zeros(len(codes), np.int64)
@@ -523,6 +548,58 @@ def orb_link_pairs(
     linked.sort(key=lambda link: (-link[2], link[0], link[1]))
     stats["linked"] = len(linked)
     return linked, stats
+
+
+# --------------------------------------------------------------------------------------
+# Family rules
+# --------------------------------------------------------------------------------------
+
+
+def parse_family_rule(text: str, whole_source: Optional[str] = None) -> Tuple[str, str, str]:
+    """Parse a ``--family`` argument into ``(source, regex, name)``.
+
+    ``NAME=REGEX`` applies to every source; ``SOURCE:NAME=REGEX`` to one source. ``whole_source``
+    overrides the source (used by ``--single-group-source``). Raises ``ValueError`` on an empty
+    name or pattern or an invalid regex.
+    """
+    head, sep, pattern = text.partition("=")
+    if not sep or not head.strip() or not pattern.strip():
+        raise ValueError(f"invalid family rule {text!r}; expected NAME=REGEX or SOURCE:NAME=REGEX")
+    source, colon, name = head.partition(":")
+    if not colon:
+        source, name = "*", head
+    if whole_source:
+        source = whole_source
+    if not name.strip() or not source.strip():
+        raise ValueError(f"invalid family rule {text!r}; empty source or name")
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid family rule {text!r}: {exc}") from exc
+    return source.strip(), pattern, name.strip()
+
+
+def _compile_family_rules(rules: Sequence[Tuple[str, str, str]]):
+    compiled = []
+    for source, pattern, name in rules:
+        try:
+            compiled.append((source, re.compile(pattern, re.IGNORECASE), name))
+        except re.error as exc:
+            raise ValueError(f"invalid family rule ({source!r}, {pattern!r}, {name!r}): {exc}") from exc
+    return compiled
+
+
+def _family_of(item: "Item", compiled) -> Optional[str]:
+    """Family key of an item (first matching rule wins) or ``None``."""
+    base = os.path.basename(item.filename or item.path)
+    for source, regex, name in compiled:
+        if source != "*" and source != item.source:
+            continue
+        match = regex.match(base)
+        if match:
+            member = match.groupdict().get("family")
+            return f"{item.source}:{name}" + (f":{member}" if member else "")
+    return None
 
 
 # --------------------------------------------------------------------------------------
@@ -659,6 +736,24 @@ def build_groups(
     stats["phash_mirror_unconfirmed"] = mirror_unconfirmed
     stats["cross_source_near_identical_links"] = cross_links
 
+    # families: one group per fixed camera / template family / video
+    compiled_rules = _compile_family_rules(cfg.family_rules)
+    family_members: Dict[str, List[int]] = defaultdict(list)
+    if compiled_rules:
+        for r, x in enumerate(s):
+            key = _family_of(x, compiled_rules)
+            if key is not None:
+                family_members[key].append(r)
+    family_ranks: set = set()
+    for key in sorted(family_members):
+        members = family_members[key]
+        if len(members) < 2:
+            continue
+        for r in members[1:]:
+            ufg.union(members[0], r)
+        family_ranks.update(members)
+    stats["families"] = {k: len(v) for k, v in sorted(family_members.items()) if len(v) >= 2}
+
     # Roboflow stems
     cross_stem_groups = generic_stem_groups = 0
     if cfg.link_stems:
@@ -706,31 +801,22 @@ def build_groups(
                 reason_rank[r] = next((k for k in _REASON_ORDER if k in kinds[r]), "component")
 
     # ORB keypoint links: GROUP crops / watermarked / recoloured copies, only among kept images
+    # (family members are already one group per family and are not described again)
     stats["orb"] = {"enabled": False}
     if cfg.orb_link:
-        kept_ranks = [r for r in range(n) if keep_rank[r]]
+        kept_ranks = [r for r in range(n) if keep_rank[r] and r not in family_ranks]
         linked, stats["orb"] = orb_link_pairs(
             [s[r].path for r in kept_ranks],
             lambda a, b: ufg.find(kept_ranks[a]) == ufg.find(kept_ranks[b]),
             cfg,
             workers=workers,
         )
-        # strongest links first; a link that would build a group above the cap is skipped, so a
-        # static scene (same camera, different vehicle) or a template family cannot chain thousands
-        # of images into one unsplittable group
-        size = Counter(ufg.find(r) for r in kept_ranks)
-        applied = skipped = 0
-        for a, b, _inliers in linked:
-            ra, rb = ufg.find(kept_ranks[a]), ufg.find(kept_ranks[b])
-            if ra == rb:
-                continue
-            if size[ra] + size[rb] > cfg.orb_max_group:
-                skipped += 1
-                continue
-            ufg.union(ra, rb)
-            size[ufg.find(ra)] = size.pop(ra) + size.pop(rb)
-            applied += 1
-        stats["orb"].update({"applied": applied, "skipped_group_cap": skipped})
+        applied = 0
+        for a, b, _inliers in linked:  # strongest first; groups never lose a link to a size cap
+            if ufg.find(kept_ranks[a]) != ufg.find(kept_ranks[b]):
+                ufg.union(kept_ranks[a], kept_ranks[b])
+                applied += 1
+        stats["orb"]["applied"] = applied
 
     def relabel(uf: _UnionFind) -> List[int]:
         ids: Dict[int, int] = {}
@@ -786,6 +872,7 @@ def assign_splits(
     seed: int = 0,
     names: Sequence[str] = ("train", "valid", "test"),
     strata: Optional[Callable[[int], Any]] = None,
+    max_group_size: Optional[int] = None,
 ) -> Dict[int, str]:
     """Map every kept item index to a split name. A group never straddles splits.
 
@@ -796,6 +883,8 @@ def assign_splits(
       the requested ratios.
     * ``preserve``: "train wins": the group goes to the earliest of ``names`` that any member
       came from in its source (``strata`` is ignored).
+    * ``max_group_size``: in ``resplit``, a group with more images than this is not split and is
+      not left to chance: it goes whole to ``names[0]`` (train). ``oversize_report`` lists them.
 
     The result depends only on the item set, never on the order of ``items``.
     """
@@ -829,9 +918,15 @@ def assign_splits(
         by_stratum[label].append(g)
     for label in sorted(by_stratum, key=repr):
         glist = by_stratum[label]
-        random.Random(seed).shuffle(glist)
         total = sum(len(g) for g in glist)
         filled = [0] * len(names)
+        if max_group_size:
+            for g in [g for g in glist if len(g) > max_group_size]:
+                for i in g:
+                    split_of[i] = names[0]
+                filled[0] += len(g)
+            glist = [g for g in glist if len(g) <= max_group_size]
+        random.Random(seed).shuffle(glist)
         for g in glist:
             deficits = [fractions[k] * total - filled[k] for k in range(len(names))]
             k = max(range(len(names)), key=lambda q: (deficits[q], -q))
@@ -839,6 +934,15 @@ def assign_splits(
             for i in g:
                 split_of[i] = names[k]
     return split_of
+
+
+def oversize_report(
+    items: Sequence[Item], grouping: Grouping, max_group_size: Optional[int]
+) -> Dict[str, Any]:
+    """Groups of kept images larger than ``max_group_size`` (they go whole to train in ``resplit``)."""
+    sizes = Counter(grouping.group_of[i] for i in range(len(items)) if grouping.keep[i])
+    big = sorted((v for v in sizes.values() if max_group_size and v > max_group_size), reverse=True)
+    return {"threshold": max_group_size, "groups": len(big), "images": sum(big), "largest": big[:10]}
 
 
 # --------------------------------------------------------------------------------------
@@ -916,17 +1020,28 @@ def leakage_report(
 
 
 def find_label_conflicts(
-    items: Sequence[Item], grouping: Grouping, label_of: Callable[[int], Any]
+    items: Sequence[Item],
+    grouping: Grouping,
+    label_of: Callable[[int], Any],
+    level: str = "photo",
+    only_kept: bool = False,
 ) -> List[Dict[str, Any]]:
     """Same-photo components whose members carry different labels.
 
     ``label_of(index)`` returns a hashable label (HCT: the class id). Every component with
     more than one distinct label is reported as ``{"photo_id", "members", "labels"}`` with
-    members sorted by key.
+    members sorted by key. ``level="group"`` checks the (wider) split groups instead of the
+    same-photo components: ORB, family and unconfirmed-hash links can join the same photo (or a
+    near copy) carrying two labels. ``only_kept`` ignores items already dropped.
     """
+    if level not in ("photo", "group"):
+        raise ValueError(f"level must be 'photo' or 'group', got {level!r}")
+    ids = grouping.photo_of if level == "photo" else grouping.group_of
     comps: Dict[int, List[int]] = defaultdict(list)
     for i in range(len(items)):
-        comps[grouping.photo_of[i]].append(i)
+        if only_kept and not grouping.keep[i]:
+            continue
+        comps[ids[i]].append(i)
     conflicts = []
     for pid in sorted(comps):
         members = sorted(comps[pid], key=lambda i: items[i].sort_key)
