@@ -766,3 +766,56 @@ def test_find_label_conflicts_at_group_level_finds_mixed_groups():
     assert [m["members"] for m in mixed] == [[0, 1]] and mixed[0]["labels"] == ["closed", "open"]
     with pytest.raises(ValueError):
         di.find_label_conflicts([a], g, lambda i: 0, level="nope")
+
+
+# --------------------------------------------------------------------------- ORB vote counting (memory-lean implementation)
+
+
+def test_code_dtype_and_sorted_counts_and_lookup():
+    assert di._code_dtype(65535) == np.uint32 and di._code_dtype(65536) == np.int64
+    uniq, counts = di._sorted_counts([np.array([5, 3, 3], np.uint32), np.array([5, 9], np.uint32)], np.uint32)
+    assert uniq.tolist() == [3, 5, 9] and counts.tolist() == [2, 2, 1]
+    assert di._lookup(uniq, counts, np.array([3, 4, 9, 100], np.uint32)).tolist() == [2, 0, 1, 0]
+    empty_u, empty_c = di._sorted_counts([], np.uint32)
+    assert len(empty_u) == 0 and di._lookup(empty_u, empty_c, np.array([1], np.uint32)).tolist() == [0]
+
+
+def test_orb_candidates_agree_with_a_brute_force_vote_count():
+    rng = np.random.default_rng(5)
+    base = rng.integers(0, 256, (40, 32), dtype=np.uint8)
+    noisy = base.copy()
+    noisy[:, 0] ^= rng.integers(0, 2, 40, dtype=np.uint8)          # some bytes differ, most keys survive
+    flipped_src = rng.integers(0, 256, (40, 32), dtype=np.uint8)   # descriptors of image 0's mirror (made-up)
+    mats = [  # (orig descriptors, mirror descriptors) per image
+        (base, flipped_src),
+        (noisy, rng.integers(0, 256, (40, 32), dtype=np.uint8)),          # image 1: near copy of 0 (direct)
+        (flipped_src.copy(), rng.integers(0, 256, (40, 32), dtype=np.uint8)),  # image 2: its original is image 0's mirror
+        (rng.integers(0, 256, (40, 32), dtype=np.uint8), rng.integers(0, 256, (40, 32), dtype=np.uint8)),
+    ]
+    descs = [(8, 8, o, np.zeros((len(o), 2), np.float32), f, np.zeros((len(f), 2), np.float32)) for o, f in mats]
+    n = len(descs)
+    got = {(i, j): (mirrored, votes) for i, j, mirrored, votes in di._orb_candidates(descs, n, 1, 10, lambda a, b: False)}
+
+    rng_tables = np.random.default_rng(di._ORB_SEED)
+    expected = {}
+    for _ in range(di._ORB_TABLES):
+        cols = np.sort(rng_tables.choice(32, 3, replace=False))
+        buckets = {}
+        for img, (o, f) in enumerate(mats):
+            for flag, m in ((0, o), (1, f)):
+                for row in m:
+                    key = (int(row[cols[0]]) << 16) | (int(row[cols[1]]) << 8) | int(row[cols[2]])
+                    buckets.setdefault(key, []).append((img, flag))
+        for members in buckets.values():
+            if not 2 <= len(members) <= di._ORB_RUN_CAP:
+                continue
+            for x in range(len(members)):
+                for y in range(x + 1, len(members)):
+                    (ia, fa), (ib, fb) = members[x], members[y]
+                    if ia != ib:
+                        pair = (min(ia, ib), max(ia, ib))
+                        d, m_ = expected.get(pair, (0, 0))
+                        expected[pair] = (d + (fa == fb), m_ + (fa != fb))
+    assert {k: (v[1] > v[0], v[0] + v[1]) for k, v in expected.items()} == got
+    assert got[(0, 1)] == (False, got[(0, 1)][1]) and got[(0, 1)][1] > 20  # near copy: direct votes
+    assert got[(0, 2)][0] is True  # image 2 is the mirror of image 0

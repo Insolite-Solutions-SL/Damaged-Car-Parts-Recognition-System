@@ -355,15 +355,21 @@ def orb_describe(args: Tuple[str, int, int]) -> Optional[Tuple[Any, ...]]:
     return (frame.shape[1], frame.shape[0], *parts)
 
 
+def _code_dtype(n: int):
+    """Smallest unsigned type that holds a pair code ``lo * n + hi`` (halves the memory of the votes)."""
+    return np.uint32 if n * n < 2 ** 32 else np.int64
+
+
 def _table_pairs(keys: np.ndarray, owner: np.ndarray, n: int):
     """Pairs of different images that share a key in one table: (direct, mirror) pair codes.
 
     ``owner`` encodes ``image * 2 + mirrored`` (int32), so one array carries both.
     """
+    dtype = _code_dtype(n)
     order = np.argsort(keys, kind="stable")
     ks, ow = keys[order], owner[order]
     del order
-    empty = np.zeros(0, np.int64)
+    empty = np.zeros(0, dtype)
     if len(ks) < 2:
         return empty, empty
     change = np.empty(len(ks), dtype=bool)
@@ -385,7 +391,7 @@ def _table_pairs(keys: np.ndarray, owner: np.ndarray, n: int):
             break
         a, b = ow[pos], ow[pos + step]
         img_a, img_b = (a >> 1).astype(np.int64), (b >> 1).astype(np.int64)
-        code = np.minimum(img_a, img_b) * n + np.maximum(img_a, img_b)
+        code = (np.minimum(img_a, img_b) * n + np.maximum(img_a, img_b)).astype(dtype)
         other_image = img_a != img_b
         flipped = ((a ^ b) & 1) == 1
         direct.append(code[other_image & ~flipped])
@@ -393,17 +399,32 @@ def _table_pairs(keys: np.ndarray, owner: np.ndarray, n: int):
     return (np.concatenate(direct) if direct else empty), (np.concatenate(mirror) if mirror else empty)
 
 
-def _add_counts(acc, codes: np.ndarray):
-    """Accumulate ``codes`` into ``acc = (sorted unique codes, counts)`` (streaming vote count)."""
-    if not len(codes):
-        return acc
-    uniq, counts = np.unique(codes, return_counts=True)
-    if acc is None:
-        return uniq, counts.astype(np.int64)
-    merged = np.concatenate([acc[0], uniq])
-    weights = np.concatenate([acc[1], counts.astype(np.int64)])
-    keys, inverse = np.unique(merged, return_inverse=True)
-    return keys, np.bincount(inverse, weights=weights).astype(np.int64)
+def _sorted_counts(parts: List[np.ndarray], dtype):
+    """``(unique codes, counts)`` of the concatenation of ``parts`` (freed as it goes)."""
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return np.zeros(0, dtype), np.zeros(0, np.int32)
+    codes = np.concatenate(parts)
+    parts.clear()
+    codes.sort()
+    change = np.empty(len(codes), dtype=bool)
+    change[0] = True
+    np.not_equal(codes[1:], codes[:-1], out=change[1:])
+    first = np.flatnonzero(change)
+    del change
+    counts = np.diff(np.append(first, len(codes))).astype(np.int32)
+    unique = codes[first]
+    return unique, counts
+
+
+def _lookup(unique: np.ndarray, counts: np.ndarray, codes: np.ndarray) -> np.ndarray:
+    """Counts of ``codes`` in a sorted ``(unique, counts)`` table (0 when absent)."""
+    out = np.zeros(len(codes), np.int32)
+    if len(unique):
+        at = np.minimum(np.searchsorted(unique, codes), len(unique) - 1)
+        hit = unique[at] == codes
+        out[hit] = counts[at[hit]]
+    return out
 
 
 def _orb_candidates(descs, n, min_votes, top_k, is_linked):
@@ -413,18 +434,20 @@ def _orb_candidates(descs, n, min_votes, top_k, is_linked):
     keyed on three fixed random bytes of the 256-bit descriptor. Two images that show the same
     content share many keys, whatever the crop. Only pairs with at least ``min_votes`` shared
     keys are kept, at most ``top_k`` per image, and pairs already in one group are skipped.
-    Votes are accumulated table by table, so memory does not grow with the number of tables.
+    Pair codes are stored as uint32 whenever ``n`` allows, which keeps the memory low.
     """
     rows = [(k, d) for k, d in enumerate(descs) if d is not None and len(d[2]) + len(d[4])]
     if not rows:
         return []
+    dtype = _code_dtype(n)
     desc = np.concatenate([d[2] for _, d in rows] + [d[4] for _, d in rows])
     owner = np.concatenate(
         [np.full(len(d[2]), 2 * k, np.int32) for k, d in rows]
         + [np.full(len(d[4]), 2 * k + 1, np.int32) for k, d in rows]
     )
     rng = np.random.default_rng(_ORB_SEED)
-    direct_acc = mirror_acc = None
+    direct_parts: List[np.ndarray] = []
+    mirror_parts: List[np.ndarray] = []
     for _ in range(_ORB_TABLES):
         cols = np.sort(rng.choice(32, 3, replace=False))
         keys = (
@@ -434,18 +457,17 @@ def _orb_candidates(descs, n, min_votes, top_k, is_linked):
         )
         d_codes, m_codes = _table_pairs(keys, owner, n)
         del keys
-        direct_acc = _add_counts(direct_acc, d_codes)
-        mirror_acc = _add_counts(mirror_acc, m_codes)
-        del d_codes, m_codes
+        direct_parts.append(d_codes)
+        mirror_parts.append(m_codes)
     del desc, owner
-    empty = (np.zeros(0, np.int64), np.zeros(0, np.int64))
-    ud, cd = direct_acc if direct_acc is not None else empty
-    um, cm = mirror_acc if mirror_acc is not None else empty
-    codes = np.union1d(ud, um)
-    votes_d = np.zeros(len(codes), np.int64)
-    votes_m = np.zeros(len(codes), np.int64)
-    votes_d[np.searchsorted(codes, ud)] = cd
-    votes_m[np.searchsorted(codes, um)] = cm
+    ud, cd = _sorted_counts(direct_parts, dtype)
+    um, cm = _sorted_counts(mirror_parts, dtype)
+    # a pair that reaches min_votes in total has at least half of them on one side: look only at
+    # those pairs and fetch the other side's count by binary search
+    half = (min_votes + 1) // 2
+    codes = np.union1d(ud[cd >= half], um[cm >= half])
+    votes_d, votes_m = _lookup(ud, cd, codes), _lookup(um, cm, codes)
+    del ud, cd, um, cm
     total = votes_d + votes_m
     sel = total >= min_votes
     codes, votes_d, votes_m, total = codes[sel], votes_d[sel], votes_m[sel], total[sel]
