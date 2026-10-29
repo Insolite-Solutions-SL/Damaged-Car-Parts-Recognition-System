@@ -75,7 +75,7 @@ class IntegrityConfig:
     orb_size: int = 384  # long side (px) of the frame the keypoints are detected on
     orb_min_votes: int = 8  # shared keypoint-hash keys needed to verify a candidate pair
     orb_top_k: int = 6  # max candidate partners verified per image
-    orb_min_inliers: int = 15  # RANSAC homography inliers to call two images the same photo
+    orb_min_inliers: int = 12  # RANSAC homography inliers to call two images the same photo
     orb_min_coverage: float = 0.02  # min fraction of a frame spanned by the inliers
 
     def to_dict(self) -> Dict[str, Any]:

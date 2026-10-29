@@ -425,7 +425,7 @@ def test_integrity_config_round_trips_to_dict():
     cfg = di.IntegrityConfig(seed=3, ratios=(0.8, 0.15, 0.05), source_priority=["a", "b"])
     d = cfg.to_dict()
     assert d["seed"] == 3 and d["ratios"] == [0.8, 0.15, 0.05] and d["phash_threshold"] == 4
-    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 15
+    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12
 
 
 # --------------------------------------------------------------------------- ORB link stage
