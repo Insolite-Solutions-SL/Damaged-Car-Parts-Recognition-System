@@ -457,3 +457,83 @@ def test_cli_default_drops_the_images_and_the_flag_restores_the_old_behaviour(cr
     kept = tmp_path / "kept"
     dpt.main(base + ["--output-dir", str(kept), "--decision", "body_crack=dent"])
     assert "cardd__c0.jpg" in names_in(str(kept)) and report_of(kept)["damage_drop"]["classes"] == []
+
+
+# ------------------------------------------------------------------ round 3: camera families, oversize groups
+
+
+@pytest.fixture
+def camera_sources(tmp_path):
+    """A fixed-camera family ('cam*', unrelated pixels, spread over the source splits) plus other photos."""
+    a, b = tmp_path / "A", tmp_path / "B"
+    write_data_yaml(a, CARDD)
+    write_data_yaml(b, CARDD)
+    for k in range(24):
+        write_item(a, ("train", "valid", "test")[k % 3], f"cam{k:02d}.jpg", photo(300 + k), ["0 0.5 0.5 0.4 0.4"])
+    for k in range(40):
+        write_item(b, ("train", "valid", "test")[k % 3], f"other{k:02d}.jpg", photo(600 + k), ["1 0.5 0.5 0.4 0.4"])
+    return str(a), str(b)
+
+
+def where_split(out):
+    return {n.split("__", 1)[1]: s for s in SPLITS for n in os.listdir(os.path.join(out, s, "images"))}
+
+
+def test_a_family_rule_keeps_a_whole_camera_in_one_split_and_reports_it(camera_sources, tmp_path):
+    cfg = di.IntegrityConfig(seed=3, orb_link=False, family_rules=(("*", r"^cam", "cam"),))
+    out = tmp_path / "fam"
+    run(camera_sources, out, source_names=["a", "b"], integrity=cfg)
+    found = where_split(str(out))
+    assert len({found[f"cam{k:02d}.jpg"] for k in range(24)}) == 1
+    rep = report_of(out)
+    assert rep["groups"]["families"] == {"a:cam": 24} and rep["params"]["family_rules"] == [["*", "^cam", "cam"]]
+    free = tmp_path / "free"
+    run(camera_sources, free, source_names=["a", "b"], integrity=di.IntegrityConfig(seed=3, orb_link=False))
+    assert len({where_split(str(free))[f"cam{k:02d}.jpg"] for k in range(24)}) > 1  # spread without the rule
+
+
+def test_oversize_groups_go_whole_to_train_and_are_reported(camera_sources, tmp_path):
+    cfg = di.IntegrityConfig(seed=1, orb_link=False, family_rules=(("*", r"^cam", "cam"),), max_group_size=10)
+    for seed in range(4):
+        out = tmp_path / f"o{seed}"
+        run(camera_sources, out, source_names=["a", "b"], integrity=dataclasses_replace(cfg, seed=seed))
+        assert {where_split(str(out))[f"cam{k:02d}.jpg"] for k in range(24)} == {"train"}
+    rep = report_of(tmp_path / "o0")
+    assert rep["groups"]["oversize"]["groups"] == 1 and rep["groups"]["oversize"]["images"] == 24
+    assert all(r["any"] == 0 for r in rep["leakage"].values())
+
+
+def dataclasses_replace(cfg, **kw):
+    import dataclasses
+    return dataclasses.replace(cfg, **kw)
+
+
+def test_cli_family_and_single_group_source_flags(camera_sources, tmp_path):
+    a, b = camera_sources
+    base = ["--merge-datasets", "--input-dirs", a, b, "--use-remapping", "--source-names", "a", "b", "--workers", "0",
+            "--no-orb-link", "--seed", "2"]
+    out = tmp_path / "fam"
+    dpt.main(base + ["--output-dir", str(out), "--family", "cam=^cam"])
+    assert report_of(out)["groups"]["families"] == {"a:cam": 24}
+    whole = tmp_path / "whole"
+    dpt.main(base + ["--output-dir", str(whole), "--single-group-source", "a"])
+    assert len(set(v for k, v in where_split(str(whole)).items() if k.startswith("cam"))) == 1
+    assert report_of(whole)["groups"]["families"] == {"a:source": 24}
+
+
+def test_a_family_rule_for_an_unknown_source_is_an_error(camera_sources, tmp_path):
+    cfg = di.IntegrityConfig(orb_link=False, family_rules=(("typo", ".*", "all"),))
+    with pytest.raises(ValueError, match="unknown source"):
+        run(camera_sources, tmp_path / "out", source_names=["a", "b"], integrity=cfg)
+    assert not (tmp_path / "out").exists()
+    with pytest.raises(SystemExit):
+        dpt.main(["--merge-datasets", "--input-dirs", *camera_sources, "--output-dir", str(tmp_path / "o2"), "--use-remapping",
+                  "--family", "broken"])
+
+
+def test_unrecognised_image_folders_are_warned_about(tmp_path, capsys):
+    a, b = two_sources(tmp_path)
+    write_item(a, "holdout", "z.jpg", photo(5), ["0 0.5 0.5 0.4 0.4"])  # looks like a split, is not one
+    run((a, b), tmp_path / "out", source_names=["a", "b"])
+    assert "holdout" in capsys.readouterr().out
+    assert report_of(tmp_path / "out")["inputs"]["a"]["unrecognized_dirs"] == [os.path.join("holdout", "images")]

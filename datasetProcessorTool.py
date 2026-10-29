@@ -940,6 +940,7 @@ def _collect_items(tags, input_dirs, include_unlabeled):
                 'without_label_skipped': 0, 'unreadable': 0}
         if found.unrecognized:
             info['unrecognized_dirs'] = found.unrecognized
+            print(f"WARNING: source {tag!r}: image folders not recognised as a split are ignored: {found.unrecognized}")
         for split, img_path, label in found.entries:
             if label is None and not include_unlabeled:
                 info['without_label_skipped'] += 1
@@ -1052,6 +1053,9 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
     tags = _source_tags(input_dirs, source_names)
     if not cfg.source_priority:
         cfg.source_priority = list(tags)
+    for rule_source, _pattern, rule_name in cfg.family_rules:
+        if rule_source != '*' and rule_source not in tags:
+            raise ValueError(f"family rule {rule_name!r} refers to unknown source {rule_source!r}; sources: {tags}")
 
     # classes first: nothing is touched on disk before this passes
     src_classes = {tag: _read_source_names(d) for tag, d in zip(tags, input_dirs)}
@@ -1095,7 +1099,8 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
 
     grouping = di.build_groups(readable, cfg, workers=workers)
     damage_drop = _drop_damage_images(readable, live, grouping, per_item, labels, drop_image_classes)
-    split_of_local = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS)
+    split_of_local = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS,
+                                      max_group_size=cfg.max_group_size)
     leakage = di.leakage_report(readable, split_of_local, cfg)
     leaked = {s: r for s, r in leakage.items() if r['any'] > 0}
     if leaked:
@@ -1185,7 +1190,9 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
             'exact_md5_extra_files': grouping.stats['exact_md5_extra_files'],
         },
         'groups': {'count': grouping.stats['groups'], 'max_size': grouping.stats['max_group_size'], 'size_hist': size_hist,
-                   'orb': grouping.stats['orb'], 'mirror_unconfirmed_grouped': grouping.stats['phash_mirror_unconfirmed']},
+                   'orb': grouping.stats['orb'], 'mirror_unconfirmed_grouped': grouping.stats['phash_mirror_unconfirmed'],
+                   'families': grouping.stats['families'],
+                   'oversize': di.oversize_report(readable, grouping, cfg.max_group_size)},
         'split_counts': split_counts,
         'class_hist': {s: dict(sorted(class_hist[s].items())) for s in SPLITS},
         'images_without_boxes': no_boxes,
@@ -1727,6 +1734,13 @@ def main(argv=None):
     parser.add_argument('--no-mirror', action='store_true', help='Do not link horizontally mirrored copies')
     parser.add_argument('--no-stem-links', action='store_true', help='Do not link images that share a Roboflow stem')
     parser.add_argument('--no-stem-dedup', action='store_true', help='Group, but do not drop, cross-source copies that share a stem')
+    parser.add_argument('--family', action='append', default=[], metavar='[SOURCE:]NAME=REGEX',
+                        help='Files whose name matches REGEX are ONE group (fixed camera, template family, video). '
+                             'A (?P<family>...) group in REGEX gives one group per value. Repeatable')
+    parser.add_argument('--single-group-source', action='append', default=[], metavar='TAG',
+                        help='Treat the whole source TAG as one group (a fixed camera): its images never straddle splits')
+    parser.add_argument('--max-group-size', type=int, default=500,
+                        help='Groups larger than this are never split: with resplit they go whole to train')
     parser.add_argument('--no-orb-link', action='store_true',
                         help='Skip the ORB keypoint links that group crops / watermarked / recoloured copies (faster, leakier)')
     parser.add_argument('--source-names', nargs='+', help='One short tag per --input-dirs entry (default: directory names)')
@@ -1778,6 +1792,13 @@ def main(argv=None):
             source_priority=args.source_priority,
         )
         decisions = parse_decisions(args.decision)
+        try:
+            family_rules = tuple([di.parse_family_rule(t) for t in args.family]
+                                 + [di.parse_family_rule('source=.*', whole_source=tag) for tag in args.single_group_source])
+        except ValueError as exc:
+            parser.error(str(exc))
+        integrity.family_rules = family_rules
+        integrity.max_group_size = args.max_group_size
         try:
             drop_image_classes = damage_dropped_sources(args.config, decisions) if args.damage_drop == 'image' else []
             merge_datasets(
