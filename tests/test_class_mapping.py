@@ -186,3 +186,25 @@ def test_get_class_id_skips_classes_mapped_to_none():
     cats = [{"id": 1, "name": "wheel"}, {"id": 2, "name": "dent"}]
     assert dpt.get_class_id(1, cats, resolved, list(targets), allow_new_classes=True) is None
     assert dpt.get_class_id(2, cats, resolved, list(targets)) == TARGETS.index("dent")
+
+
+# ------------------------------------------------------------------ damage classes dropped by a decision
+
+
+def test_damage_dropped_sources_follow_the_decisions():
+    f = dpt.damage_dropped_sources
+    assert f(dpt.DEFAULT_CONFIG_PATH) == ["crack"]                       # body_crack defaults to drop
+    assert f(dpt.DEFAULT_CONFIG_PATH, {"body_crack": "dent"}) == []
+    assert f(dpt.DEFAULT_CONFIG_PATH, {"scratch": "drop"}) == ["crack", "dent-or-scratch", "scratch"]
+    assert f(dpt.DEFAULT_CONFIG_PATH, {"glass": "drop"}) == sorted(["crack"] + GLASS_SOURCES)
+    assert f(dpt.DEFAULT_CONFIG_PATH, {"trunk": "drop"}) == ["crack", "damaged-trunk"]
+
+
+def test_intact_parts_are_never_reported_as_dropped_damage():
+    reported = set(dpt.damage_dropped_sources(dpt.DEFAULT_CONFIG_PATH, {"scratch": "drop", "glass": "drop", "trunk": "drop"}))
+    assert not reported & set(INTACT)
+
+
+def test_damage_dropped_sources_validates_decisions():
+    with pytest.raises(ValueError, match="unknown decision"):
+        dpt.damage_dropped_sources(dpt.DEFAULT_CONFIG_PATH, {"nope": "drop"})

@@ -277,6 +277,32 @@ def load_mapping_config(config_path, decisions=None):
     return resolved, list(config['target_classes'])
 
 
+def damage_dropped_sources(config_path, decisions=None):
+    """Source damage classes that a taxonomy decision drops (sorted).
+
+    Intact parts and tyres (``drop_classes``) are not damage and are never listed. Images that
+    contained one of these classes must not be kept as clean background: they would teach the
+    model that, for example, a crack is "no damage". ``decisions`` are the ``--decision`` overrides.
+    """
+    with open(config_path, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    validate_mapping_config(config)
+    known = config.get('decisions') or {}
+    decisions = dict(decisions or {})
+    for name, choice in decisions.items():
+        if name not in known:
+            raise ValueError(f"unknown decision {name!r}; available: {sorted(known)}")
+        if choice not in known[name]['choices']:
+            raise ValueError(
+                f"{choice!r} is not a valid choice for decision {name!r}; choose from {known[name]['choices']}")
+    dropped = []
+    for name, decision in known.items():
+        for source, default in (decision.get('sources') or {}).items():
+            if decisions.get(name, default) == DROP:
+                dropped.append(source)
+    return sorted(dropped)
+
+
 def unknown_source_classes(names, resolved, targets):
     """Source class names that the mapping does not mention (in input order).
 
@@ -945,9 +971,46 @@ def _output_names(items, kept):
     return proposed
 
 
+def _drop_damage_images(readable, live, grouping, per_item, labels, classes):
+    """Remove images (and all copies of their photo) that contained a dropped damage class.
+
+    Runs after deduplication and before the split. Returns the numbers for the report.
+    """
+    classes = set(classes or [])
+    info = {'policy': 'drop_image' if classes else 'background', 'classes': sorted(classes), 'images_dropped': 0,
+            'directly_flagged': 0, 'copies_dropped_with_photo': 0, 'by_class': {}, 'background_only': 0,
+            'with_other_boxes': 0}
+    if not classes:
+        return info
+    hits = {}
+    for k in range(len(readable)):
+        found = {name for (name, target) in per_item[live[k]][0]['class_flow'] if target is None and name in classes}
+        if found:
+            hits[k] = found
+    photo_hits = {}
+    for k, found in hits.items():
+        photo_hits.setdefault(grouping.photo_of[k], set()).update(found)
+    for k in range(len(readable)):
+        if not grouping.keep[k] or grouping.photo_of[k] not in photo_hits:
+            continue
+        direct = k in hits
+        grouping.keep[k] = False
+        grouping.drop_reason[k] = 'damage_class_dropped:' + ','.join(sorted(photo_hits[grouping.photo_of[k]]))
+        info['images_dropped'] += 1
+        if direct:
+            info['directly_flagged'] += 1
+            for name in hits[k]:
+                info['by_class'][name] = info['by_class'].get(name, 0) + 1
+            info['background_only' if not labels[live[k]] else 'with_other_boxes'] += 1
+        else:
+            info['copies_dropped_with_photo'] += 1
+    info['by_class'] = dict(sorted(info['by_class'].items()))
+    return info
+
+
 def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_config=None, use_remapping=False,
                    *, source_names=None, integrity=None, keep_emptied=True, include_unlabeled=False,
-                   overwrite=False, workers=0, allow_unmapped=False, report_extras=None):
+                   overwrite=False, workers=0, allow_unmapped=False, report_extras=None, drop_image_classes=None):
     """Merge several YOLO datasets into one leakage-free dataset.
 
     Images are fingerprinted (MD5 + perceptual hash), cross-source copies are dropped, and the
@@ -973,6 +1036,9 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
         workers: processes used for fingerprinting (0 = serial).
         allow_unmapped: drop unknown source classes instead of failing.
         report_extras: extra entries for ``params`` in the report.
+        drop_image_classes: source class names (damage classes dropped by a decision, see
+            ``damage_dropped_sources``). Every image that contained one, and every copy of that
+            photo, is left out instead of being kept as background. ``None``/empty: off.
 
     Returns:
         dict: legacy-style statistics plus the full ``report``.
@@ -1028,6 +1094,7 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
     live = [index_of[id(it)] for it in readable]            # indices into `items`, in `readable` order
 
     grouping = di.build_groups(readable, cfg, workers=workers)
+    damage_drop = _drop_damage_images(readable, live, grouping, per_item, labels, drop_image_classes)
     split_of_local = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS)
     leakage = di.leakage_report(readable, split_of_local, cfg)
     leaked = {s: r for s, r in leakage.items() if r['any'] > 0}
@@ -1083,7 +1150,8 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
             rel = f"{split_of_local[k]}/images/{names[k]}"
             rows.append([rel] + base + [split_of_local[k], 'kept', ''])
         else:
-            rows.append([''] + base + ['', 'dropped_dup', grouping.drop_reason[k]])
+            status = 'dropped_damage_class' if grouping.drop_reason[k].startswith('damage_class_dropped') else 'dropped_dup'
+            rows.append([''] + base + ['', status, grouping.drop_reason[k]])
     for i in sorted(emptied, key=lambda q: items[q].sort_key):
         if not keep_emptied:
             it = items[i]
@@ -1122,6 +1190,7 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
         'class_hist': {s: dict(sorted(class_hist[s].items())) for s in SPLITS},
         'images_without_boxes': no_boxes,
         'emptied_by_mapping': sum(1 for k in kept_local if live[k] in emptied),
+        'damage_drop': damage_drop,
         'label_conflicts': {'components': len(conflicts),
                             'examples': [[readable[m].path for m in c['members']] for c in conflicts[:10]]},
         'leakage': leakage,
@@ -1664,6 +1733,9 @@ def main(argv=None):
     parser.add_argument('--source-priority', nargs='+', help='Source tags, first wins when the same photo appears in several')
     parser.add_argument('--drop-emptied', action='store_true',
                         help='Drop images whose boxes were all removed by the mapping (default: keep them as background)')
+    parser.add_argument('--damage-drop', choices=['image', 'background'], default='image',
+                        help="Images that contained a damage class dropped by a decision (e.g. crack): "
+                             "'image' (default) drops the image; 'background' keeps it with no box")
     parser.add_argument('--include-unlabeled', action='store_true', help='Keep images without a label file as background')
     parser.add_argument('--overwrite', action='store_true', help='Replace the generated files of a previous run in --output-dir')
     parser.add_argument('--workers', type=int, default=min(8, os.cpu_count() or 1),
@@ -1707,6 +1779,7 @@ def main(argv=None):
         )
         decisions = parse_decisions(args.decision)
         try:
+            drop_image_classes = damage_dropped_sources(args.config, decisions) if args.damage_drop == 'image' else []
             merge_datasets(
                 args.input_dirs,
                 args.output_dir,
@@ -1721,7 +1794,9 @@ def main(argv=None):
                 overwrite=args.overwrite,
                 workers=args.workers,
                 allow_unmapped=args.allow_unmapped,
-                report_extras={'config': os.path.abspath(args.config), 'decisions': decisions},
+                report_extras={'config': os.path.abspath(args.config), 'decisions': decisions,
+                               'damage_drop': args.damage_drop},
+                drop_image_classes=drop_image_classes,
             )
         except ValueError as exc:
             parser.error(str(exc))

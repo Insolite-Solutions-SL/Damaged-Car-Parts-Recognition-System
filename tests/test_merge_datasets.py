@@ -249,7 +249,7 @@ def test_cli_decision_flag_changes_the_taxonomy(sources, tmp_path):
     a, b = sources
     out = tmp_path / "out"
     dpt.main(["--merge-datasets", "--input-dirs", a, b, "--output-dir", str(out), "--use-remapping",
-              "--decision", "scratch=drop", "--source-names", "cardd", "rf46", "--workers", "0"])
+              "--decision", "scratch=drop", "--damage-drop", "background", "--source-names", "cardd", "rf46", "--workers", "0"])
     flow = {(r["source"], r["source_class"]): r["target"] for r in report_of(out)["class_flow"]}
     assert flow[("rf46", "scratch")] is None and flow[("cardd", "dent")] == "dent"
     assert report_of(out)["params"]["decisions"] == {"scratch": "drop"}
@@ -385,3 +385,75 @@ def test_a_source_whose_images_have_no_labels_names_the_reason(tmp_path):
     with pytest.raises(ValueError, match="include-unlabeled"):
         run((a, b, str(nolabel)), tmp_path / "out", source_names=["a", "b", "n"])
     run((a, b, str(nolabel)), tmp_path / "ok", source_names=["a", "b", "n"], include_unlabeled=True)
+
+
+# ------------------------------------------------------------------ round 2: dropped damage class drops the image
+
+
+@pytest.fixture
+def crack_sources(tmp_path):
+    """CarDD-style source with crack images, and an RF-style source holding a copy of one of them."""
+    a, b = tmp_path / "cardd", tmp_path / "rf"
+    write_data_yaml(a, CARDD)
+    write_data_yaml(b, RF)
+    write_item(a, "train", "d0.jpg", photo(1), ["0 0.5 0.5 0.4 0.4"])                       # dent only
+    write_item(a, "train", "c0.jpg", photo(2), ["2 0.5 0.5 0.4 0.4"])                       # crack only
+    write_item(a, "train", "c1.jpg", photo(3), ["0 0.3 0.3 0.2 0.2", "2 0.7 0.7 0.2 0.2"])  # dent + crack
+    write_item(a, "train", "d1.jpg", photo(4), ["1 0.5 0.5 0.4 0.4"])                       # scratch only
+    write_item(b, "train", "m0.jpg", photo(5), ["0 0.5 0.5 0.4 0.4"])                       # intact mirror only
+    write_item(b, "train", "m1.jpg", photo(6), ["1 0.5 0.5 0.4 0.4"])                       # intact door only
+    write_item(b, "valid", "c0_jpg.rf.ab12.jpg", photo(2), ["4 0.5 0.5 0.4 0.4"])           # copy of c0, labelled "crack" in RF
+    write_item(b, "valid", "c1_jpg.rf.ab12.jpg", photo(3), ["2 0.5 0.5 0.4 0.4"])           # copy of c1; RF only labelled the dent
+    write_item(b, "valid", "x0_jpg.rf.cd34.jpg", photo(7), ["4 0.5 0.5 0.4 0.4"])           # crack, no copy elsewhere
+    return str(a), str(b)
+
+
+def names_in(out):
+    return sorted(n for s in SPLITS for n in os.listdir(os.path.join(out, s, "images")))
+
+
+def test_images_that_contained_a_dropped_damage_class_are_dropped_by_default(crack_sources, tmp_path):
+    out = tmp_path / "out"
+    run(crack_sources, out, source_names=["cardd", "rf"], drop_image_classes={"crack"})
+    kept = names_in(str(out))
+    assert kept == ["cardd__d0.jpg", "cardd__d1.jpg", "rf__m0.jpg", "rf__m1.jpg"]  # intact-only stay as background
+    rep = report_of(out)
+    dd = rep["damage_drop"]
+    assert dd["policy"] == "drop_image" and dd["classes"] == ["crack"]
+    assert dd["images_dropped"] == 3
+    assert dd["by_class"] == {"crack": 3}  # c0, c1 and x0 are the kept-candidate images that contained it
+    assert dd["background_only"] == 2 and dd["with_other_boxes"] == 1  # c0 and x0 would be backgrounds; c1 has a dent
+    status = {r["source_path"].split("/")[-1]: r["status"] for r in csv.DictReader(open(out / "manifest.csv"))}
+    assert status["c0.jpg"] == "dropped_damage_class" and status["c0_jpg.rf.ab12.jpg"] == "dropped_dup"
+    assert rep["emptied_by_mapping"] == 2  # the intact-only images remain, counted as before
+
+
+def test_a_copy_of_a_flagged_photo_is_dropped_too(crack_sources, tmp_path):
+    """c1 has a crack in CarDD; RF only labelled the dent of its copy. Neither copy may survive."""
+    out = tmp_path / "out"
+    run(crack_sources, out, source_names=["cardd", "rf"], drop_image_classes={"crack"}, integrity=di.IntegrityConfig(seed=7, source_priority=["rf", "cardd"]))
+    assert all("c1" not in n and "c0" not in n for n in names_in(str(out)))
+
+
+def test_without_the_option_dropped_damage_images_stay_as_background(crack_sources, tmp_path):
+    out = tmp_path / "out"
+    run(crack_sources, out, source_names=["cardd", "rf"])
+    assert "cardd__c0.jpg" in names_in(str(out)) and report_of(out)["damage_drop"]["policy"] == "background"
+
+
+def test_cli_default_drops_the_images_and_the_flag_restores_the_old_behaviour(crack_sources, tmp_path):
+    a, b = crack_sources
+    base = ["--merge-datasets", "--input-dirs", a, b, "--use-remapping", "--source-names", "cardd", "rf", "--workers", "0", "--no-orb-link"]
+    new, old = tmp_path / "new", tmp_path / "old"
+    dpt.main(base + ["--output-dir", str(new)])
+    dpt.main(base + ["--output-dir", str(old), "--damage-drop", "background"])
+    assert "cardd__c0.jpg" not in names_in(str(new)) and report_of(new)["damage_drop"]["classes"] == ["crack"]
+    assert "cardd__c0.jpg" in names_in(str(old)) and report_of(old)["damage_drop"]["policy"] == "background"
+    # a taxonomy decision that drops another damage class extends the rule
+    sc = tmp_path / "sc"
+    dpt.main(base + ["--output-dir", str(sc), "--decision", "scratch=drop"])
+    assert "cardd__d1.jpg" not in names_in(str(sc)) and set(report_of(sc)["damage_drop"]["classes"]) == {"crack", "scratch", "dent-or-scratch"}
+    # keeping a class (crack -> dent) means nothing to drop
+    kept = tmp_path / "kept"
+    dpt.main(base + ["--output-dir", str(kept), "--decision", "body_crack=dent"])
+    assert "cardd__c0.jpg" in names_in(str(kept)) and report_of(kept)["damage_drop"]["classes"] == []
