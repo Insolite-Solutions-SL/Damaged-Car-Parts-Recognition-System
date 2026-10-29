@@ -900,27 +900,37 @@ def _source_tags(input_dirs, source_names):
 
 
 def _collect_items(tags, input_dirs, include_unlabeled):
-    """Images of every source as ``di.Item`` objects, plus their label paths and skip counters."""
+    """Images of every source as ``di.Item`` objects, plus their label paths and skip counters.
+
+    Standard (``<split>/images``, ``val`` accepted), inverted (``images/<split>``) and flat
+    (``images/`` + ``labels/``) layouts are read. A source that contributes no image is an error:
+    it would otherwise silently vanish from the dataset.
+    """
     items, label_paths = [], {}
     inputs = {}
     for tag, source_dir in zip(tags, input_dirs):
-        info = {'path': os.path.abspath(source_dir), 'images': 0, 'without_label_skipped': 0, 'unreadable': 0}
-        for split in SPLITS:
-            img_dir = os.path.join(source_dir, split, 'images')
-            lbl_dir = os.path.join(source_dir, split, 'labels')
-            if not os.path.isdir(img_dir):
+        found = di.discover_yolo_layout(source_dir, SPLITS)
+        info = {'path': os.path.abspath(source_dir), 'layout': found.layout, 'images': 0,
+                'without_label_skipped': 0, 'unreadable': 0}
+        if found.unrecognized:
+            info['unrecognized_dirs'] = found.unrecognized
+        for split, img_path, label in found.entries:
+            if label is None and not include_unlabeled:
+                info['without_label_skipped'] += 1
                 continue
-            for name in sorted(os.listdir(img_dir)):
-                if not name.lower().endswith(di.IMAGE_EXTENSIONS):
-                    continue
-                label = os.path.join(lbl_dir, os.path.splitext(name)[0] + '.txt')
-                has_label = os.path.isfile(label)
-                if not has_label and not include_unlabeled:
-                    info['without_label_skipped'] += 1
-                    continue
-                info['images'] += 1
-                label_paths[len(items)] = label if has_label else None
-                items.append(di.Item(tag, split, os.path.join(img_dir, name)))
+            info['images'] += 1
+            label_paths[len(items)] = label
+            items.append(di.Item(tag, split, img_path))
+        if info['images'] == 0:
+            hint = ''
+            if found.entries:
+                hint = (f" ({info['without_label_skipped']} images were found but none has a label file; "
+                        "use --include-unlabeled to keep them as background)")
+            elif found.unrecognized:
+                hint = f" (image folders not recognised as a split: {found.unrecognized})"
+            raise ValueError(
+                f"source {tag!r} ({source_dir}) contributes 0 images{hint}. Expected <split>/images, "
+                "images/<split> or a flat images/ + labels/ layout, with train/valid(val)/test split names.")
         inputs[tag] = info
     return items, label_paths, inputs
 
@@ -1011,10 +1021,13 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
     readable, unreadable = di.fingerprint_items(work, workers=workers)
     for it in unreadable:
         inputs[it.source]['unreadable'] += 1
+    for tag in tags:
+        if inputs[tag]['unreadable'] == inputs[tag]['images']:
+            raise ValueError(f"source {tag!r} contributes 0 readable images ({inputs[tag]['images']} unreadable)")
     index_of = {id(items[i]): i for i in candidates}
     live = [index_of[id(it)] for it in readable]            # indices into `items`, in `readable` order
 
-    grouping = di.build_groups(readable, cfg)
+    grouping = di.build_groups(readable, cfg, workers=workers)
     split_of_local = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS)
     leakage = di.leakage_report(readable, split_of_local, cfg)
     leaked = {s: r for s, r in leakage.items() if r['any'] > 0}
@@ -1103,7 +1116,8 @@ def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_
             'cross_source_near_identical_links': grouping.stats['cross_source_near_identical_links'],
             'exact_md5_extra_files': grouping.stats['exact_md5_extra_files'],
         },
-        'groups': {'count': grouping.stats['groups'], 'max_size': grouping.stats['max_group_size'], 'size_hist': size_hist},
+        'groups': {'count': grouping.stats['groups'], 'max_size': grouping.stats['max_group_size'], 'size_hist': size_hist,
+                   'orb': grouping.stats['orb'], 'mirror_unconfirmed_grouped': grouping.stats['phash_mirror_unconfirmed']},
         'split_counts': split_counts,
         'class_hist': {s: dict(sorted(class_hist[s].items())) for s in SPLITS},
         'images_without_boxes': no_boxes,
@@ -1644,6 +1658,8 @@ def main(argv=None):
     parser.add_argument('--no-mirror', action='store_true', help='Do not link horizontally mirrored copies')
     parser.add_argument('--no-stem-links', action='store_true', help='Do not link images that share a Roboflow stem')
     parser.add_argument('--no-stem-dedup', action='store_true', help='Group, but do not drop, cross-source copies that share a stem')
+    parser.add_argument('--no-orb-link', action='store_true',
+                        help='Skip the ORB keypoint links that group crops / watermarked / recoloured copies (faster, leakier)')
     parser.add_argument('--source-names', nargs='+', help='One short tag per --input-dirs entry (default: directory names)')
     parser.add_argument('--source-priority', nargs='+', help='Source tags, first wins when the same photo appears in several')
     parser.add_argument('--drop-emptied', action='store_true',
@@ -1684,6 +1700,7 @@ def main(argv=None):
             mirror_aware=not args.no_mirror,
             link_stems=not args.no_stem_links,
             stem_dedup=not args.no_stem_dedup,
+            orb_link=not args.no_orb_link,
             seed=args.seed,
             split_mode=args.split_mode,
             source_priority=args.source_priority,

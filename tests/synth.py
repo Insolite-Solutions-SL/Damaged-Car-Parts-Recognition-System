@@ -56,3 +56,31 @@ def label_files(root):
 def read_rows(path):
     with open(path) as fh:
         return [line.split() for line in fh if line.strip()]
+
+
+def rich_photo(seed, size=(320, 240)):
+    """A picture with many corners (ORB needs them): random shapes on a flat background."""
+    import random
+
+    from PIL import ImageDraw
+
+    rng = random.Random(seed)
+    img = Image.new("RGB", size, tuple(rng.randrange(40, 200) for _ in range(3)))
+    draw = ImageDraw.Draw(img)
+    for _ in range(140):
+        x0, y0 = rng.randrange(size[0]), rng.randrange(size[1])
+        w, h = rng.randrange(10, 70), rng.randrange(10, 60)
+        color = tuple(rng.randrange(256) for _ in range(3))
+        kind = rng.randrange(3)
+        if kind == 0:
+            draw.rectangle([x0, y0, x0 + w, y0 + h], fill=color)
+        elif kind == 1:
+            draw.ellipse([x0, y0, x0 + w, y0 + h], fill=color)
+        else:
+            draw.polygon([(x0, y0), (x0 + w, y0 + rng.randrange(-20, 20)), (x0 + rng.randrange(w), y0 + h)], fill=color)
+    return img
+
+
+def crop_zoom(img, box=(50, 35, 270, 205)):
+    """A zoomed crop of ``img`` at the original size (what hash links miss)."""
+    return img.crop(box).resize(img.size)

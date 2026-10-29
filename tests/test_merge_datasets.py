@@ -279,3 +279,109 @@ def test_source_names_must_be_unique(sources, tmp_path):
         run(sources, tmp_path / "out", source_names=["same", "same"])
     with pytest.raises(ValueError, match="one name per"):
         run(sources, tmp_path / "out", source_names=["only-one"])
+
+
+# ------------------------------------------------------------------ round 2: ORB links, layouts, empty sources
+
+from synth import crop_zoom, rich_photo  # noqa: E402
+
+
+def two_sources(tmp_path, a_split_dir="valid"):
+    a, b = tmp_path / "A", tmp_path / "B"
+    write_data_yaml(a, CARDD)
+    write_data_yaml(b, CARDD)
+    for k in range(6):
+        write_item(a, "train", f"a{k}.jpg", photo(40 + k), ["0 0.5 0.5 0.4 0.4"])
+    for k in range(4):
+        write_item(b, "train", f"b{k}.jpg", photo(70 + k), ["1 0.5 0.5 0.4 0.4"])
+    return str(a), str(b)
+
+
+def test_orb_links_keep_a_crop_with_its_original_split(tmp_path):
+    a, b = two_sources(tmp_path)
+    base = rich_photo(1)
+    write_item(a, "train", "scene.jpg", base, ["0 0.5 0.5 0.4 0.4"])
+    write_item(b, "test", "scene_crop.jpg", crop_zoom(base), ["0 0.5 0.5 0.4 0.4"])  # other source, other split
+    for k in range(3):
+        write_item(b, "test", f"t{k}.jpg", rich_photo(50 + k), ["0 0.5 0.5 0.4 0.4"])
+
+    def where(out):
+        found = {}
+        for s in SPLITS:
+            for name in os.listdir(os.path.join(out, s, "images")):
+                found[name] = s
+        return found
+
+    on = tmp_path / "on"
+    run((a, b), on, integrity=di.IntegrityConfig(split_mode="preserve"))
+    off = tmp_path / "off"
+    run((a, b), off, integrity=di.IntegrityConfig(split_mode="preserve", orb_link=False))
+    assert where(str(on))["cardd__scene.jpg"] == where(str(on))["rf46__scene_crop.jpg"] == "train"
+    assert where(str(off))["rf46__scene_crop.jpg"] == "test"  # the hash links alone keep it in test: a leak
+    rep = report_of(str(on))
+    assert rep["params"]["orb_link"] is True and "orb" in rep["groups"]
+    assert rep["groups"]["orb"]["linked"] >= 1
+    assert report_of(str(off))["groups"]["orb"] == {"enabled": False}
+    # ORB links never drop anything
+    assert rep["dedup"]["dropped_total"] == report_of(str(off))["dedup"]["dropped_total"]
+
+
+def test_cli_no_orb_link_flag(tmp_path):
+    a, b = two_sources(tmp_path)
+    out = tmp_path / "out"
+    dpt.main(["--merge-datasets", "--input-dirs", a, b, "--output-dir", str(out), "--use-remapping", "--no-orb-link",
+              "--source-names", "x", "y", "--workers", "0"])
+    assert report_of(str(out))["params"]["orb_link"] is False
+
+
+def test_val_inverted_and_flat_layouts_are_read(tmp_path):
+    a, b = tmp_path / "A", tmp_path / "B"
+    write_data_yaml(a, CARDD)
+    write_item(a, "train", "a0.jpg", photo(1), ["0 0.5 0.5 0.4 0.4"])
+    write_item(a, "val", "a1.jpg", photo(2), ["0 0.5 0.5 0.4 0.4"])          # "val" instead of "valid"
+    write_data_yaml(b, CARDD)
+    for k in range(3):                                                         # inverted: images/<split>
+        img_dir, lbl_dir = b / "images" / ("train" if k else "val"), b / "labels" / ("train" if k else "val")
+        img_dir.mkdir(parents=True, exist_ok=True)
+        lbl_dir.mkdir(parents=True, exist_ok=True)
+        photo(10 + k).convert("RGB").save(img_dir / f"b{k}.jpg")
+        (lbl_dir / f"b{k}.txt").write_text("1 0.5 0.5 0.4 0.4\n")
+    c = tmp_path / "C"
+    write_data_yaml(c, CARDD)                                                  # flat: images/ + labels/
+    (c / "images").mkdir()
+    (c / "labels").mkdir()
+    for k in range(4):
+        photo(20 + k).convert("RGB").save(c / "images" / f"c{k}.jpg")
+        (c / "labels" / f"c{k}.txt").write_text("0 0.5 0.5 0.4 0.4\n")
+    out = tmp_path / "out"
+    rep_stats = run((str(a), str(b), str(c)), out, source_names=["a", "b", "c"], integrity=di.IntegrityConfig(seed=1, orb_link=False))
+    rep = report_of(str(out))
+    assert {k: v["layout"] for k, v in rep["inputs"].items()} == {"a": "standard", "b": "inverted", "c": "flat"}
+    assert {k: v["images"] for k, v in rep["inputs"].items()} == {"a": 2, "b": 3, "c": 4}
+    assert rep_stats["total_images"] == 9
+
+
+def test_a_source_that_contributes_no_images_is_an_error(tmp_path, capsys):
+    a, b = two_sources(tmp_path)
+    empty = tmp_path / "empty"
+    write_data_yaml(empty, CARDD)
+    write_item(str(empty), "extra", "z.jpg", photo(5), ["0 0.5 0.5 0.4 0.4"])  # a folder that is not a split
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="contributes 0 images") as exc:
+        run((a, b, str(empty)), out, source_names=["a", "b", "empty"])
+    assert "empty" in str(exc.value) and "extra" in str(exc.value)
+    assert not out.exists()
+    argv = ["--merge-datasets", "--input-dirs", a, b, str(empty), "--output-dir", str(out), "--use-remapping", "--workers", "0"]
+    with pytest.raises(SystemExit) as sysexit:
+        dpt.main(argv)
+    assert sysexit.value.code != 0 and "contributes 0 images" in capsys.readouterr().err and not out.exists()
+
+
+def test_a_source_whose_images_have_no_labels_names_the_reason(tmp_path):
+    a, b = two_sources(tmp_path)
+    nolabel = tmp_path / "nolabel"
+    write_data_yaml(nolabel, CARDD)
+    write_item(str(nolabel), "train", "z.jpg", photo(5), [], with_label=False)
+    with pytest.raises(ValueError, match="include-unlabeled"):
+        run((a, b, str(nolabel)), tmp_path / "out", source_names=["a", "b", "n"])
+    run((a, b, str(nolabel)), tmp_path / "ok", source_names=["a", "b", "n"], include_unlabeled=True)
