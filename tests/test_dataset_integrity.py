@@ -6,10 +6,12 @@ tiny synthetic images; grouping tests use hand-made fingerprints so each link ty
 
 import os
 import random
+import sys
+from collections import Counter
 
 import numpy as np
 import pytest
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 
 import dataset_integrity as di
 
@@ -423,4 +425,206 @@ def test_integrity_config_round_trips_to_dict():
     cfg = di.IntegrityConfig(seed=3, ratios=(0.8, 0.15, 0.05), source_priority=["a", "b"])
     d = cfg.to_dict()
     assert d["seed"] == 3 and d["ratios"] == [0.8, 0.15, 0.05] and d["phash_threshold"] == 4
-    assert di.__version__ == "1.0.0"
+    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 15
+
+
+# --------------------------------------------------------------------------- ORB link stage
+
+
+def rich_photo(seed, size=(320, 240)):
+    """A 'photo' with plenty of corners (ORB needs them): random shapes on a flat background."""
+    rng = random.Random(seed)
+    img = Image.new("RGB", size, tuple(rng.randrange(40, 200) for _ in range(3)))
+    draw = ImageDraw.Draw(img)
+    for _ in range(140):
+        x0, y0 = rng.randrange(size[0]), rng.randrange(size[1])
+        w, h = rng.randrange(10, 70), rng.randrange(10, 60)
+        color = tuple(rng.randrange(256) for _ in range(3))
+        kind = rng.randrange(3)
+        if kind == 0:
+            draw.rectangle([x0, y0, x0 + w, y0 + h], fill=color)
+        elif kind == 1:
+            draw.ellipse([x0, y0, x0 + w, y0 + h], fill=color)
+        else:
+            draw.polygon([(x0, y0), (x0 + w, y0 + rng.randrange(-20, 20)), (x0 + rng.randrange(w), y0 + h)], fill=color)
+    return img
+
+
+def crop_zoom(img, box=(50, 35, 270, 205)):
+    return img.crop(box).resize(img.size)
+
+
+def watermark(img):
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+    draw.rectangle([0, 200, 320, 240], fill=(250, 250, 250))
+    draw.text((20, 212), "stockphoto.example 123456", fill=(30, 30, 30))
+    return out
+
+
+def recolour(img):
+    """A colour cast plus a brightness change (what stock-photo sites do), not a channel swap."""
+    tinted = Image.blend(img, Image.new("RGB", img.size, (210, 120, 40)), 0.3)
+    return ImageEnhance.Brightness(tinted).enhance(0.85)
+
+
+def real_items(tmp_path, specs):
+    items = []
+    for source, split, name, img in specs:
+        items.append(di.Item(source, split, save(img, tmp_path / source / split / name, "PNG")))
+    ok, bad = di.fingerprint_items(items)
+    assert not bad
+    return ok
+
+
+def test_orb_link_groups_crops_watermarks_recolours_and_mirrored_crops_but_never_drops(tmp_path):
+    base = rich_photo(1)
+    specs = [("A", "train", "orig.png", base),
+             ("B", "test", "crop.png", crop_zoom(base)),
+             ("B", "valid", "mark.png", watermark(base)),
+             ("B", "test", "recolour.png", recolour(base)),
+             ("B", "valid", "mirror_crop.png", ImageOps.mirror(crop_zoom(base)))]
+    specs += [(src, "train", f"other{k}.png", rich_photo(10 + k)) for k, src in enumerate("AABB")]
+    items = real_items(tmp_path, specs)
+    cfg = di.IntegrityConfig(source_priority=["A", "B"])
+    off = di.build_groups(items, di.IntegrityConfig(orb_link=False, source_priority=["A", "B"]))
+    on = di.build_groups(items, cfg)
+    related = [i for i, it in enumerate(items) if not it.filename.startswith("other")]
+    assert len({off.group_of[i] for i in related}) > 1  # the hash links alone miss some of them
+    assert len({on.group_of[i] for i in related}) == 1  # ORB catches crop, watermark, recolour, mirrored crop
+    others = {on.group_of[i] for i, it in enumerate(items) if it.filename.startswith("other")}
+    assert len(others) == 4 and on.group_of[related[0]] not in others
+    # the ORB links only group: the dedup outcome is exactly the one without them
+    assert on.keep == off.keep and on.drop_reason == off.drop_reason
+    assert sum(on.keep) >= 8
+    assert on.stats["orb"]["enabled"] and on.stats["orb"]["linked"] >= 3
+    assert off.stats["orb"] == {"enabled": False}
+
+
+def test_orb_groups_are_deterministic_and_independent_of_input_order(tmp_path):
+    base = rich_photo(2)
+    specs = [("A", "train", "o.png", base), ("B", "test", "c.png", crop_zoom(base)),
+             ("B", "valid", "w.png", watermark(base))]
+    specs += [("A", "train", f"x{k}.png", rich_photo(30 + k)) for k in range(4)]
+    items = real_items(tmp_path, specs)
+    first = di.build_groups(items)
+    shuffled = list(items)
+    random.Random(1).shuffle(shuffled)
+    second = di.build_groups(shuffled)
+    def partition(its, g):
+        out = {}
+        for i, it in enumerate(its):
+            out.setdefault(g.group_of[i], set()).add(it.filename)
+        return sorted(map(sorted, out.values()))
+    assert partition(items, first) == partition(shuffled, second)
+
+
+def test_orb_stage_tolerates_unreadable_files_and_can_be_disabled():
+    a, b = fake("A", "train", "a.jpg", 1), fake("B", "train", "b.jpg", 2)  # virtual paths
+    g = di.build_groups([a, b])
+    assert g.stats["orb"]["unreadable"] == 2 and g.stats["orb"]["linked"] == 0 and g.group_of[0] != g.group_of[1]
+    assert di.build_groups([a, b], di.IntegrityConfig(orb_link=False)).stats["orb"] == {"enabled": False}
+
+
+def test_orb_stage_without_opencv_fails_with_an_actionable_message(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    a, b = fake("A", "train", "a.jpg", 1), fake("B", "train", "b.jpg", 2)
+    with pytest.raises(ImportError, match="orb_link=False"):
+        di.build_groups([a, b])
+    di.build_groups([a, b], di.IntegrityConfig(orb_link=False))
+
+
+def test_unconfirmed_mirror_pairs_group_but_do_not_dedup():
+    a = fake("A", "train", "a.jpg", 5)
+    b = fake("B", "test", "b.jpg", 5, mirror_of=a)
+    b.thumb = _vec(999)  # close mirrored hash, thumbnail correlation far below ncc_min
+    g = di.build_groups([a, b], di.IntegrityConfig(orb_link=False))
+    assert g.keep == [True, True]
+    assert g.group_of[0] == g.group_of[1] and g.photo_of[0] != g.photo_of[1]
+    assert g.stats["phash_mirror_unconfirmed"] == 1
+    blind = di.build_groups([a, b], di.IntegrityConfig(orb_link=False, mirror_aware=False))
+    assert blind.group_of[0] != blind.group_of[1]
+
+
+# --------------------------------------------------------------------------- stratified split
+
+
+def test_resplit_with_strata_keeps_every_class_at_the_ratios():
+    items = [fake("S", "x", f"a{k}.jpg", k) for k in range(80)] + [fake("S", "x", f"b{k}.jpg", 1000 + k) for k in range(20)]
+    cls = {i: (0 if i < 80 else 1) for i in range(100)}
+    cfg = di.IntegrityConfig(orb_link=False)
+    g = di.build_groups(items, cfg)
+    plain = di.assign_splits(items, g, "resplit", (0.7, 0.2, 0.1), 3)
+    strat = di.assign_splits(items, g, "resplit", (0.7, 0.2, 0.1), 3, strata=lambda i: cls[i])
+    for label, size in ((0, 80), (1, 20)):
+        counts = Counter(strat[i] for i in range(100) if cls[i] == label)
+        assert counts == {"train": round(0.7 * size), "valid": round(0.2 * size), "test": round(0.1 * size)}
+    assert strat != plain
+    again = di.assign_splits(list(reversed(items)), di.build_groups(list(reversed(items)), cfg), "resplit", (0.7, 0.2, 0.1), 3,
+                             strata=lambda i: cls[99 - i])
+    assert {items[i].sort_key: v for i, v in strat.items()} == {list(reversed(items))[i].sort_key: v for i, v in again.items()}
+
+
+def test_strata_label_of_a_mixed_group_is_its_majority():
+    items = [fake("S", "x", f"m{k}.jpg", 1, flip_bits=k % 2) for k in range(3)] + [fake("S", "x", f"o{k}.jpg", 50 + k) for k in range(9)]
+    cfg = di.IntegrityConfig(orb_link=False)
+    g = di.build_groups(items, cfg)
+    labels = {0: "a", 1: "a", 2: "b"}
+    out = di.assign_splits(items, g, "resplit", (0.5, 0.5), 0, ("train", "valid"), strata=lambda i: labels.get(i, "c"))
+    assert len({out[0], out[1], out[2]}) == 1  # the group of three never splits
+
+
+# --------------------------------------------------------------------------- layouts
+
+
+def tiny(path, color=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8), (color, 0, 0)).save(path)
+    return str(path)
+
+
+def label(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("0 0.5 0.5 0.2 0.2\n")
+
+
+def test_layout_standard_with_val_alias_and_missing_labels(tmp_path):
+    tiny(tmp_path / "train" / "images" / "a.jpg")
+    label(tmp_path / "train" / "labels" / "a.txt")
+    tiny(tmp_path / "val" / "images" / "b.jpg")  # "val" counts as "valid"; no label file
+    found = di.discover_yolo_layout(str(tmp_path))
+    assert found.layout == "standard"
+    assert [(s, os.path.basename(i), l is not None) for s, i, l in found.entries] == [("train", "a.jpg", True), ("valid", "b.jpg", False)]
+    assert di.discover_yolo_layout(str(tmp_path), ("train", "val", "test")).entries[1][0] == "val"
+
+
+def test_layout_inverted_and_flat(tmp_path):
+    inv = tmp_path / "inv"
+    tiny(inv / "images" / "train" / "a.jpg")
+    label(inv / "labels" / "train" / "a.txt")
+    tiny(inv / "images" / "val" / "b.jpg")
+    found = di.discover_yolo_layout(str(inv))
+    assert found.layout == "inverted" and [e[0] for e in found.entries] == ["train", "valid"]
+    assert found.entries[0][2] is not None and found.entries[1][2] is None
+    flat = tmp_path / "flat"
+    tiny(flat / "images" / "a.jpg")
+    tiny(flat / "images" / "b.png")
+    label(flat / "labels" / "a.txt")
+    found = di.discover_yolo_layout(str(flat))
+    assert found.layout == "flat" and [e[0] for e in found.entries] == ["train", "train"]
+    assert [e[2] is not None for e in found.entries] == [True, False]
+
+
+def test_layout_none_lists_what_it_could_not_use(tmp_path):
+    tiny(tmp_path / "extra" / "images" / "a.jpg")
+    (tmp_path / "notes.txt").write_text("x")
+    found = di.discover_yolo_layout(str(tmp_path))
+    assert found.layout == "none" and found.entries == []
+    assert found.unrecognized == [os.path.join("extra", "images")]
+
+
+def test_layout_ambiguous_split_folders_are_rejected(tmp_path):
+    tiny(tmp_path / "valid" / "images" / "a.jpg")
+    tiny(tmp_path / "val" / "images" / "b.jpg")
+    with pytest.raises(ValueError, match="ambiguous"):
+        di.discover_yolo_layout(str(tmp_path))

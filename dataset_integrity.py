@@ -14,15 +14,19 @@ What it provides
 ----------------
 * Image fingerprints: MD5, 64-bit perceptual hash (pHash, imagehash-compatible), the pHash of
   the horizontally mirrored image, and a 32x32 zero-mean thumbnail used for NCC confirmation.
-* ``build_groups``: union-find over exact, near-identical (mirror aware) and Roboflow-stem links.
-  It yields leakage-free "groups" (the unit that must never be split) and a cross-source
-  deduplication decision.
-* ``assign_splits``: deterministic, seeded, group-aware split (``resplit``) or "train wins"
-  (``preserve``).
+* ``build_groups``: union-find over exact, near-identical (mirror aware), Roboflow-stem and ORB
+  keypoint links (crops, watermarks, recolours). It yields leakage-free "groups" (the unit that
+  must never be split) and a cross-source deduplication decision. The ORB links only GROUP images;
+  they never drop one.
+* ``assign_splits``: deterministic, seeded, group-aware split (``resplit``, optionally stratified
+  by class) or "train wins" (``preserve``).
 * ``leakage_report``: recomputes train/held-out leakage independently of the grouping.
 * ``find_label_conflicts``: the same photo carrying different labels.
 * ``normalize_label_lines``: YOLO label cleanup (polygons and mixed files become 5-token boxes).
+* ``discover_yolo_layout``: finds the images of a YOLO dataset in the usual layouts.
 * ``check_output_dir``: guards against writing into (or over) the wrong directory.
+
+The ORB stage needs OpenCV (an ultralytics dependency); it is imported lazily.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import numpy as np
 from PIL import Image
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
@@ -65,6 +69,14 @@ class IntegrityConfig:
     split_mode: str = "resplit"  # "resplit" or "preserve"
     ratios: Tuple[float, ...] = (0.7, 0.2, 0.1)
     source_priority: Optional[List[str]] = None  # first = wins dedup; None = order of appearance
+    # ORB keypoint link: groups crops / watermarked / recoloured / mirrored copies (never drops)
+    orb_link: bool = True
+    orb_features: int = 300  # keypoints per image
+    orb_size: int = 384  # long side (px) of the frame the keypoints are detected on
+    orb_min_votes: int = 8  # shared keypoint-hash keys needed to verify a candidate pair
+    orb_top_k: int = 6  # max candidate partners verified per image
+    orb_min_inliers: int = 15  # RANSAC homography inliers to call two images the same photo
+    orb_min_coverage: float = 0.02  # min fraction of a frame spanned by the inliers
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -283,6 +295,213 @@ def fingerprint_items(items: Sequence[Item], workers: int = 0) -> Tuple[List[Ite
 
 
 # --------------------------------------------------------------------------------------
+# ORB link stage (crops, watermarks, recolours, mirrored crops)
+# --------------------------------------------------------------------------------------
+
+_ORB_TABLES = 10      # hash tables of the keypoint index
+_ORB_RUN_CAP = 12     # keys shared by more images than this are stop words (flat sky, borders...)
+_ORB_RATIO = 0.75     # Lowe ratio test
+_ORB_SEED = 0xC0FFEE  # fixes the (random) byte positions of the hash tables
+
+
+def _require_cv2():
+    try:
+        import cv2
+    except ImportError as exc:  # pragma: no cover - depends on the environment
+        raise ImportError(
+            "the ORB link stage needs OpenCV (an ultralytics dependency): install opencv-python "
+            "or disable the stage (IntegrityConfig(orb_link=False) / --no-orb-link)"
+        ) from exc
+    return cv2
+
+
+def orb_describe(args: Tuple[str, int, int]) -> Optional[Tuple[Any, ...]]:
+    """ORB keypoints of one image and of its horizontal mirror. Top level for multiprocessing.
+
+    Returns ``(width, height, desc, points, desc_mirror, points_mirror)`` of the downscaled
+    grayscale frame (``size`` px on the long side), or ``None`` if the file cannot be read.
+    """
+    path, size, nfeatures = args
+    cv2 = _require_cv2()
+    cv2.setNumThreads(0)
+    try:
+        with Image.open(path) as im:
+            im.draft("L", (size, size))  # fast, reduced-size JPEG decode
+            gray = im.convert("L")
+            w0, h0 = gray.size
+            scale = float(size) / max(w0, h0)
+            if scale < 1.0:
+                gray = gray.resize((max(8, round(w0 * scale)), max(8, round(h0 * scale))), _LANCZOS)
+        frame = np.asarray(gray, dtype=np.uint8)
+    except Exception:  # noqa: BLE001 - unreadable file
+        return None
+    orb = cv2.ORB_create(nfeatures=nfeatures)
+    parts: List[Any] = []
+    for img in (frame, np.ascontiguousarray(frame[:, ::-1])):
+        kps, des = orb.detectAndCompute(img, None)
+        if des is None or not len(kps):
+            parts += [np.zeros((0, 32), np.uint8), np.zeros((0, 2), np.float32)]
+        else:
+            parts += [des, np.array([k.pt for k in kps], dtype=np.float32)]
+    return (frame.shape[1], frame.shape[0], *parts)
+
+
+def _table_pairs(keys: np.ndarray, owner: np.ndarray, mirrored: np.ndarray, n: int):
+    """Pairs of different images that share a key in one table: (direct, mirror) pair codes."""
+    order = np.argsort(keys, kind="stable")
+    ks, ow, mi = keys[order], owner[order], mirrored[order]
+    empty = np.zeros(0, np.int64)
+    if len(ks) < 2:
+        return empty, empty
+    change = np.empty(len(ks), dtype=bool)
+    change[0] = True
+    change[1:] = ks[1:] != ks[:-1]
+    starts = np.nonzero(change)[0]
+    lengths = np.diff(np.append(starts, len(ks)))
+    run_id = np.repeat(np.arange(len(starts)), lengths)
+    run_len = lengths[run_id]
+    pos = np.nonzero((run_len >= 2) & (run_len <= _ORB_RUN_CAP))[0]
+    direct: List[np.ndarray] = []
+    mirror: List[np.ndarray] = []
+    for step in range(1, _ORB_RUN_CAP):
+        pos = pos[pos + step < len(ks)]
+        pos = pos[run_id[pos] == run_id[pos + step]]
+        if not len(pos):
+            break
+        a, b = ow[pos].astype(np.int64), ow[pos + step].astype(np.int64)
+        code = np.minimum(a, b) * n + np.maximum(a, b)
+        other_image = a != b
+        flipped = mi[pos] != mi[pos + step]
+        direct.append(code[other_image & ~flipped])
+        mirror.append(code[other_image & flipped])
+    return (np.concatenate(direct) if direct else empty), (np.concatenate(mirror) if mirror else empty)
+
+
+def _orb_candidates(descs, n, min_votes, top_k, is_linked):
+    """Candidate pairs ``(i, j, mirrored, votes)`` by voting on shared keypoint-hash keys.
+
+    Every descriptor (of the image and of its mirror) is hashed by ``_ORB_TABLES`` tables, each
+    keyed on three fixed random bytes of the 256-bit descriptor. Two images that show the same
+    content share many keys, whatever the crop. Only pairs with at least ``min_votes`` shared
+    keys are kept, at most ``top_k`` per image, and pairs already in one group are skipped.
+    """
+    rows = [(k, d) for k, d in enumerate(descs) if d is not None and len(d[2]) + len(d[4])]
+    if not rows:
+        return []
+    mats, owners, flags = [], [], []
+    for k, d in rows:
+        mats.append(d[2])
+        owners.append(np.full(len(d[2]), k, np.int32))
+        flags.append(np.zeros(len(d[2]), np.int8))
+    for k, d in rows:
+        mats.append(d[4])
+        owners.append(np.full(len(d[4]), k, np.int32))
+        flags.append(np.ones(len(d[4]), np.int8))
+    desc, owner, mirrored = np.concatenate(mats), np.concatenate(owners), np.concatenate(flags)
+    rng = np.random.default_rng(_ORB_SEED)
+    direct_all: List[np.ndarray] = []
+    mirror_all: List[np.ndarray] = []
+    for _ in range(_ORB_TABLES):
+        cols = np.sort(rng.choice(32, 3, replace=False))
+        keys = (
+            (desc[:, cols[0]].astype(np.uint32) << 16)
+            | (desc[:, cols[1]].astype(np.uint32) << 8)
+            | desc[:, cols[2]].astype(np.uint32)
+        )
+        d_codes, m_codes = _table_pairs(keys, owner, mirrored, n)
+        direct_all.append(d_codes)
+        mirror_all.append(m_codes)
+    d_codes, m_codes = np.concatenate(direct_all), np.concatenate(mirror_all)
+    ud, cd = np.unique(d_codes, return_counts=True)
+    um, cm = np.unique(m_codes, return_counts=True)
+    codes = np.union1d(ud, um)
+    votes_d = np.zeros(len(codes), np.int64)
+    votes_m = np.zeros(len(codes), np.int64)
+    votes_d[np.searchsorted(codes, ud)] = cd
+    votes_m[np.searchsorted(codes, um)] = cm
+    total = votes_d + votes_m
+    sel = total >= min_votes
+    codes, votes_d, votes_m, total = codes[sel], votes_d[sel], votes_m[sel], total[sel]
+    used = np.zeros(n, np.int32)
+    out = []
+    for q in np.lexsort((codes, -total)).tolist():
+        i, j = divmod(int(codes[q]), n)
+        if used[i] >= top_k and used[j] >= top_k:
+            continue
+        if is_linked(i, j):
+            continue
+        used[i] += 1
+        used[j] += 1
+        out.append((i, j, bool(votes_m[q] > votes_d[q]), int(total[q])))
+    return out
+
+
+def _orb_verify(a: Tuple[Any, ...], b: Tuple[Any, ...], mirrored: bool, ransac_px: float) -> Tuple[int, float]:
+    """RANSAC homography between the keypoints of two images: ``(inliers, coverage)``.
+
+    ``mirrored`` matches the mirror of ``a`` against ``b``. Coverage is the largest fraction of
+    either frame spanned by the inliers (a crop covers the whole small image).
+    """
+    cv2 = _require_cv2()
+    wa, ha, da, pa, dfa, pfa = a
+    wb, hb, db, pb, _, _ = b
+    desc_a, pts_a = (dfa, pfa) if mirrored else (da, pa)
+    if len(desc_a) < 6 or len(db) < 6:
+        return 0, 0.0
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(desc_a, db, k=2)
+    good = [m[0] for m in matches if len(m) == 2 and m[0].distance < _ORB_RATIO * m[1].distance]
+    if len(good) < 6:
+        return 0, 0.0
+    src = np.float32([pts_a[m.queryIdx] for m in good])
+    dst = np.float32([pb[m.trainIdx] for m in good])
+    homography, mask = cv2.findHomography(src, dst, cv2.RANSAC, ransac_px)
+    if homography is None or mask is None:
+        return 0, 0.0
+    inl = mask.ravel() == 1
+    count = int(inl.sum())
+    if count == 0:
+        return 0, 0.0
+
+    def span(pts: np.ndarray, w: int, h: int) -> float:
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        return float((hi[0] - lo[0]) * (hi[1] - lo[1]) / (w * h))
+
+    return count, max(span(src[inl], wa, ha), span(dst[inl], wb, hb))
+
+
+def orb_link_pairs(
+    paths: Sequence[str], is_linked: Callable[[int, int], bool], cfg: "IntegrityConfig", workers: int = 0
+) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
+    """Index pairs of ``paths`` that show the same photo despite crops, watermarks or recolouring.
+
+    CPU only (OpenCV ORB). The result is meant for GROUPING (keep both images in one split),
+    never for dropping files. Deterministic for a given OpenCV build.
+    """
+    n = len(paths)
+    stats: Dict[str, Any] = {"enabled": True, "images": n, "unreadable": 0, "candidates": 0, "linked": 0}
+    if n < 2:
+        return [], stats
+    _require_cv2()
+    jobs = [(p, cfg.orb_size, cfg.orb_features) for p in paths]
+    if workers and workers > 1:
+        with Pool(workers) as pool:
+            res = pool.map(orb_describe, jobs, chunksize=16)
+    else:
+        res = [orb_describe(j) for j in jobs]
+    stats["unreadable"] = sum(r is None for r in res)
+    candidates = _orb_candidates(res, n, cfg.orb_min_votes, cfg.orb_top_k, is_linked)
+    stats["candidates"] = len(candidates)
+    ransac_px = max(2.0, 0.01 * cfg.orb_size)
+    linked: List[Tuple[int, int]] = []
+    for i, j, mirrored, _votes in candidates:
+        inliers, coverage = _orb_verify(res[i], res[j], mirrored, ransac_px)
+        if inliers >= cfg.orb_min_inliers and coverage >= cfg.orb_min_coverage:
+            linked.append((i, j))
+    stats["linked"] = len(linked)
+    return linked, stats
+
+
+# --------------------------------------------------------------------------------------
 # Grouping and deduplication
 # --------------------------------------------------------------------------------------
 
@@ -325,8 +544,13 @@ class Grouping:
 _REASON_ORDER = ("exact_md5", "near_identical", "mirror_near_identical", "stem")
 
 
-def build_groups(items: Sequence[Item], cfg: Optional[IntegrityConfig] = None) -> Grouping:
-    """Link, group and deduplicate ``items`` (all of them must be fingerprinted)."""
+def build_groups(
+    items: Sequence[Item], cfg: Optional[IntegrityConfig] = None, workers: int = 0
+) -> Grouping:
+    """Link, group and deduplicate ``items`` (all of them must be fingerprinted).
+
+    ``workers`` > 1 parallelises the ORB keypoint extraction (see ``orb_link_pairs``).
+    """
     cfg = cfg or IntegrityConfig()
     n = len(items)
     for it in items:
@@ -387,7 +611,7 @@ def build_groups(items: Sequence[Item], cfg: Optional[IntegrityConfig] = None) -
     stats["phash_direct_unconfirmed"] = unconfirmed
 
     # near-identical, mirrored
-    mirror_confirmed = 0
+    mirror_confirmed = mirror_unconfirmed = 0
     if cfg.mirror_aware:
         mirror: Dict[Tuple[int, int], int] = {}
         for i, j, d in near_pairs(ph, phm, cfg.phash_threshold):
@@ -404,7 +628,11 @@ def build_groups(items: Sequence[Item], cfg: Optional[IntegrityConfig] = None) -
                     kinds[i].add("mirror_near_identical")
                     kinds[j].add("mirror_near_identical")
                     cross_links += 1
+            else:  # like the direct case: an unconfirmed close hash still groups, never dedups
+                mirror_unconfirmed += 1
+                ufg.union(i, j)
     stats["phash_mirror_confirmed"] = mirror_confirmed
+    stats["phash_mirror_unconfirmed"] = mirror_unconfirmed
     stats["cross_source_near_identical_links"] = cross_links
 
     # Roboflow stems
@@ -452,6 +680,19 @@ def build_groups(items: Sequence[Item], cfg: Optional[IntegrityConfig] = None) -
                 reason_rank[r] = "exact_md5"
             else:
                 reason_rank[r] = next((k for k in _REASON_ORDER if k in kinds[r]), "component")
+
+    # ORB keypoint links: GROUP crops / watermarked / recoloured copies, only among kept images
+    stats["orb"] = {"enabled": False}
+    if cfg.orb_link:
+        kept_ranks = [r for r in range(n) if keep_rank[r]]
+        linked, stats["orb"] = orb_link_pairs(
+            [s[r].path for r in kept_ranks],
+            lambda a, b: ufg.find(kept_ranks[a]) == ufg.find(kept_ranks[b]),
+            cfg,
+            workers=workers,
+        )
+        for a, b in linked:
+            ufg.union(kept_ranks[a], kept_ranks[b])
 
     def relabel(uf: _UnionFind) -> List[int]:
         ids: Dict[int, int] = {}
@@ -506,13 +747,17 @@ def assign_splits(
     ratios: Any = (0.7, 0.2, 0.1),
     seed: int = 0,
     names: Sequence[str] = ("train", "valid", "test"),
+    strata: Optional[Callable[[int], Any]] = None,
 ) -> Dict[int, str]:
     """Map every kept item index to a split name. A group never straddles splits.
 
     * ``resplit``: groups (ordered by their smallest member key, then shuffled with
       ``random.Random(seed)``) go greedily to the split with the largest remaining deficit.
+      With ``strata`` (``item index -> label``, e.g. the class) each group takes the label of
+      the majority of its members and every stratum is split on its own, so all strata keep
+      the requested ratios.
     * ``preserve``: "train wins": the group goes to the earliest of ``names`` that any member
-      came from in its source.
+      came from in its source (``strata`` is ignored).
 
     The result depends only on the item set, never on the order of ``items``.
     """
@@ -535,15 +780,26 @@ def assign_splits(
     if mode != "resplit":
         raise ValueError(f"unknown split mode {mode!r}")
     fractions = _normalise_ratios(ratios, names)
-    random.Random(seed).shuffle(ordered)
-    total = sum(len(g) for g in ordered)
-    filled = [0] * len(names)
+
+    by_stratum: Dict[Any, List[List[int]]] = defaultdict(list)
     for g in ordered:
-        deficits = [fractions[k] * total - filled[k] for k in range(len(names))]
-        k = max(range(len(names)), key=lambda q: (deficits[q], -q))
-        filled[k] += len(g)
-        for i in g:
-            split_of[i] = names[k]
+        if strata is None:
+            label: Any = None
+        else:  # majority label of the group; ties broken by the label itself
+            counts = Counter(strata(i) for i in g)
+            label = sorted(counts, key=lambda lab: (-counts[lab], repr(lab)))[0]
+        by_stratum[label].append(g)
+    for label in sorted(by_stratum, key=repr):
+        glist = by_stratum[label]
+        random.Random(seed).shuffle(glist)
+        total = sum(len(g) for g in glist)
+        filled = [0] * len(names)
+        for g in glist:
+            deficits = [fractions[k] * total - filled[k] for k in range(len(names))]
+            k = max(range(len(names)), key=lambda q: (deficits[q], -q))
+            filled[k] += len(g)
+            for i in g:
+                split_of[i] = names[k]
     return split_of
 
 
@@ -729,6 +985,103 @@ def _fmt(value: float) -> str:
 def format_yolo_box(box: Box) -> str:
     cls, cx, cy, w, h = box
     return f"{cls} {_fmt(cx)} {_fmt(cy)} {_fmt(w)} {_fmt(h)}"
+
+
+# --------------------------------------------------------------------------------------
+# YOLO dataset layouts
+# --------------------------------------------------------------------------------------
+
+_SPLIT_ALIASES = {
+    "train": ("train",),
+    "valid": ("valid", "val", "validation"),
+    "val": ("val", "valid", "validation"),
+    "test": ("test",),
+}
+
+
+@dataclass
+class YoloLayout:
+    """Images of one YOLO dataset: ``entries`` are ``(split, image_path, label_path | None)``."""
+
+    layout: str  # "standard" | "inverted" | "flat" | "none"
+    entries: List[Tuple[str, str, Optional[str]]]
+    unrecognized: List[str]  # sub-directories that look like splits but were not used
+
+
+def _list_images(directory: str) -> List[str]:
+    return sorted(f for f in os.listdir(directory) if f.lower().endswith(IMAGE_EXTENSIONS))
+
+
+def _alias_dirs(base: str, split: str, tail: Tuple[str, ...], head: Tuple[str, ...] = ()) -> List[str]:
+    found = []
+    for alias in _SPLIT_ALIASES.get(split, (split,)):
+        path = os.path.join(base, *head, alias, *tail)
+        if os.path.isdir(path):
+            found.append(path)
+    return found
+
+
+def discover_yolo_layout(
+    source_dir: str, splits: Sequence[str] = ("train", "valid", "test")
+) -> YoloLayout:
+    """Find the images of a YOLO dataset, whatever the layout.
+
+    * ``standard``: ``<split>/images`` + ``<split>/labels`` (``val`` / ``validation`` count as
+      ``valid``);
+    * ``inverted``: ``images/<split>`` + ``labels/<split>``;
+    * ``flat``: ``images/`` + ``labels/`` with no split folders (the annotation tool export);
+      every image is reported in the first split (re-split it with ``resplit``).
+
+    The first layout that yields images wins. ``layout == "none"`` (no entries) means the
+    directory holds nothing recognisable: callers must treat that as an error.
+    """
+    entries: List[Tuple[str, str, Optional[str]]] = []
+
+    def collect(split: str, img_dir: str, lbl_dir: str) -> None:
+        for name in _list_images(img_dir):
+            label = os.path.join(lbl_dir, os.path.splitext(name)[0] + ".txt")
+            entries.append((split, os.path.join(img_dir, name), label if os.path.isfile(label) else None))
+
+    for layout in ("standard", "inverted"):
+        for split in splits:
+            if layout == "standard":
+                imgs = _alias_dirs(source_dir, split, ("images",))
+            else:
+                imgs = _alias_dirs(source_dir, split, (), head=("images",))
+            if len(imgs) > 1:
+                raise ValueError(f"{source_dir}: ambiguous split folders for {split!r}: {imgs}")
+            if imgs:
+                if layout == "standard":
+                    lbl_dir = os.path.join(os.path.dirname(imgs[0]), "labels")
+                else:
+                    lbl_dir = os.path.join(source_dir, "labels", os.path.basename(imgs[0]))
+                collect(split, imgs[0], lbl_dir)
+        if entries:
+            return YoloLayout(layout, entries, _unused_image_dirs(source_dir, entries))
+    flat = os.path.join(source_dir, "images")
+    if os.path.isdir(flat):
+        collect(splits[0], flat, os.path.join(source_dir, "labels"))
+        if entries:
+            return YoloLayout("flat", entries, [])
+    return YoloLayout("none", [], _unused_image_dirs(source_dir, []))
+
+
+def _unused_image_dirs(source_dir: str, entries: Sequence[Tuple[str, str, Optional[str]]]) -> List[str]:
+    """Image folders of ``source_dir`` (``x/images`` or ``images/x``) that no entry came from."""
+    used = {os.path.dirname(e[1]) for e in entries}
+    candidates: List[str] = []
+    for name in sorted(os.listdir(source_dir)):
+        path = os.path.join(source_dir, name)
+        if not os.path.isdir(path):
+            continue
+        candidates.append(os.path.join(path, "images"))
+        if name == "images":
+            candidates += [os.path.join(path, sub) for sub in sorted(os.listdir(path))]
+    return [
+        os.path.relpath(c, source_dir)
+        for c in candidates
+        if os.path.isdir(c) and c not in used and _list_images(c)
+    ]
 
 
 # --------------------------------------------------------------------------------------
