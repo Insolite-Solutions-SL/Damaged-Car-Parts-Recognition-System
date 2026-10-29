@@ -194,6 +194,8 @@ Opciones para la fusión de datasets:
 Opciones adicionales de integridad (la fusión agrupa por foto y no puede filtrar entre splits):
 - `--seed` (por defecto 0), `--split-mode {resplit,preserve}` (`preserve` respeta los splits de origen; "train gana")
 - `--phash-threshold 4`, `--ncc-min 0.95`, `--no-mirror`, `--no-stem-links`, `--no-stem-dedup`
+- Enlaces ORB (por defecto activos): agrupan, en el mismo split, recortes, marcas de agua, recoloreados y espejos de una misma foto que el hash perceptual no ve; nunca descartan nada. Solo CPU (OpenCV). `--no-orb-link` los desactiva (más rápido, más fuga)
+- `--damage-drop {image,background}` (por defecto `image`): si una decisión descarta una clase de **daño** (p. ej. `crack`), se descarta la imagen que la contenía (y las copias de esa foto) en vez de dejarla como fondo, que enseñaría "grieta = no daño". Las partes intactas y neumáticos siguen como fondo. El report trae `damage_drop` con los contadores
 - `--source-names`, `--source-priority`: etiquetas de cada fuente y cuál gana si una misma foto aparece en varias
 - `--drop-emptied`: descarta las imágenes que se quedan sin cajas tras el mapeo (por defecto se mantienen como fondo)
 - `--include-unlabeled`, `--overwrite`, `--workers`
@@ -205,6 +207,8 @@ python datasetProcessorTool.py --merge-datasets \
   --input-dirs data_cardd data_cardd_roboflow_need_merge_classes data_ready \
   --source-names cardd rf46 surya --output-dir data_merged --use-remapping --seed 42
 ```
+
+Cada fuente puede tener layout estándar (`<split>/images`, también `val`), invertido (`images/<split>`) o plano (`images/` + `labels/`, el export de la annotation tool); una fuente que no aporta ninguna imagen es un **error** (no se ignora en silencio).
 
 El directorio de salida debe ser nuevo (o una salida previa de esta herramienta con `--overwrite`). La fusión nunca modifica las entradas y escribe, además de `train/ valid/ test/` y `data.yaml`:
 - `splits/{train,valid,test}.txt`: el split persistido y versionable
