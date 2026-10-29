@@ -425,7 +425,7 @@ def test_integrity_config_round_trips_to_dict():
     cfg = di.IntegrityConfig(seed=3, ratios=(0.8, 0.15, 0.05), source_priority=["a", "b"])
     d = cfg.to_dict()
     assert d["seed"] == 3 and d["ratios"] == [0.8, 0.15, 0.05] and d["phash_threshold"] == 4
-    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12 and d["orb_max_group"] == 30
+    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12 and d["orb_max_group"] == 500 and d["orb_rel_strength"] == 0.6
 
 
 # --------------------------------------------------------------------------- ORB link stage
@@ -516,6 +516,25 @@ def test_orb_links_cannot_build_a_group_larger_than_the_cap(tmp_path):
     assert max(sizes.values()) <= 3 and capped.stats["orb"]["skipped_group_cap"] > 0
     assert all(capped.keep)  # the cap only limits grouping, nothing is dropped
     assert free.stats["orb"]["applied"] >= 1 and free.stats["orb"]["skipped_group_cap"] == 0
+
+
+def test_relative_strength_filter_drops_weak_scene_links_but_keeps_a_crop_of_its_best_match():
+    links = [(0, 1, 140), (2, 3, 130), (1, 2, 40),  # two augmentation pairs joined by a weak background link
+             (4, 5, 25), (5, 6, 150)]               # 4 is a weak crop of 5: its best (and only) link is 25
+    kept = di._relative_strength_filter(links, 0.6)
+    assert (1, 2, 40) not in kept
+    assert (4, 5, 25) in kept and {(0, 1, 140), (2, 3, 130), (5, 6, 150)} <= set(kept)
+    assert di._relative_strength_filter(links, 0) == links
+
+
+def test_orb_rel_strength_is_reported_and_configurable(tmp_path):
+    base = rich_photo(8)
+    items = real_items(tmp_path, [("A", "train", "o.png", base), ("B", "test", "c.png", crop_zoom(base)),
+                                  ("A", "train", "x.png", rich_photo(90))])
+    strict = di.build_groups(items, di.IntegrityConfig(orb_rel_strength=0.6))
+    loose = di.build_groups(items, di.IntegrityConfig(orb_rel_strength=0.0))
+    assert strict.stats["orb"]["verified"] >= strict.stats["orb"]["linked"] >= 1
+    assert loose.stats["orb"]["linked"] >= strict.stats["orb"]["linked"]
 
 
 def test_orb_groups_are_deterministic_and_independent_of_input_order(tmp_path):

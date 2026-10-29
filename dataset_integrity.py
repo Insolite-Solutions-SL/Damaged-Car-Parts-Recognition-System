@@ -77,7 +77,8 @@ class IntegrityConfig:
     orb_top_k: int = 6  # max candidate partners verified per image
     orb_min_inliers: int = 12  # RANSAC homography inliers to call two images the same photo
     orb_min_coverage: float = 0.02  # min fraction of a frame spanned by the inliers
-    orb_max_group: int = 30  # ORB links may not build a group larger than this (no mega-groups)
+    orb_rel_strength: float = 0.6  # a link must reach this fraction of the weaker endpoint's best link
+    orb_max_group: int = 500  # ORB links may not build a group larger than this (no mega-groups)
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -470,6 +471,24 @@ def _orb_verify(a: Tuple[Any, ...], b: Tuple[Any, ...], mirrored: bool, ransac_p
     return count, max(span(src[inl], wa, ha), span(dst[inl], wb, hb))
 
 
+def _relative_strength_filter(
+    links: Sequence[Tuple[int, int, int]], fraction: float
+) -> List[Tuple[int, int, int]]:
+    """Keep the links whose inliers reach ``fraction`` of the best link of their weaker endpoint.
+
+    Photos of one scene (same camera, same car park) match each other on the static background
+    with far fewer inliers than a photo matches its own augmentations. Without this filter those
+    weak background links chain unrelated photos into one huge group.
+    """
+    if fraction <= 0:
+        return list(links)
+    best: Dict[int, int] = defaultdict(int)
+    for i, j, inliers in links:
+        best[i] = max(best[i], inliers)
+        best[j] = max(best[j], inliers)
+    return [link for link in links if link[2] >= fraction * min(best[link[0]], best[link[1]])]
+
+
 def orb_link_pairs(
     paths: Sequence[str], is_linked: Callable[[int, int], bool], cfg: "IntegrityConfig", workers: int = 0
 ) -> Tuple[List[Tuple[int, int, int]], Dict[str, Any]]:
@@ -499,6 +518,8 @@ def orb_link_pairs(
         inliers, coverage = _orb_verify(res[i], res[j], mirrored, ransac_px)
         if inliers >= cfg.orb_min_inliers and coverage >= cfg.orb_min_coverage:
             linked.append((i, j, inliers))
+    stats["verified"] = len(linked)
+    linked = _relative_strength_filter(linked, cfg.orb_rel_strength)
     linked.sort(key=lambda link: (-link[2], link[0], link[1]))
     stats["linked"] = len(linked)
     return linked, stats
