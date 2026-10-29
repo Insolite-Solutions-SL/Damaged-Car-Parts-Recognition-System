@@ -425,7 +425,7 @@ def test_integrity_config_round_trips_to_dict():
     cfg = di.IntegrityConfig(seed=3, ratios=(0.8, 0.15, 0.05), source_priority=["a", "b"])
     d = cfg.to_dict()
     assert d["seed"] == 3 and d["ratios"] == [0.8, 0.15, 0.05] and d["phash_threshold"] == 4
-    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12
+    assert di.__version__ == "1.1.0" and d["orb_link"] is True and d["orb_min_inliers"] == 12 and d["orb_max_group"] == 30
 
 
 # --------------------------------------------------------------------------- ORB link stage
@@ -499,6 +499,23 @@ def test_orb_link_groups_crops_watermarks_recolours_and_mirrored_crops_but_never
     assert sum(on.keep) >= 8
     assert on.stats["orb"]["enabled"] and on.stats["orb"]["linked"] >= 3
     assert off.stats["orb"] == {"enabled": False}
+
+
+def test_orb_links_cannot_build_a_group_larger_than_the_cap(tmp_path):
+    base = rich_photo(4)
+    boxes = [(0, 0, 320, 240), (10, 8, 310, 232), (20, 16, 300, 224), (30, 24, 290, 216),
+             (40, 30, 280, 210), (50, 38, 270, 202), (14, 40, 300, 230), (30, 10, 292, 190)]
+    specs = [("A", "train", f"v{k}.png", crop_zoom(base, box)) for k, box in enumerate(boxes)]
+    specs += [("A", "train", f"other{k}.png", rich_photo(70 + k)) for k in range(3)]
+    items = real_items(tmp_path, specs)
+    free = di.build_groups(items, di.IntegrityConfig(orb_max_group=30))
+    family = [i for i, it in enumerate(items) if it.filename.startswith("v")]
+    assert len({free.group_of[i] for i in family}) == 1  # one family, one group
+    capped = di.build_groups(items, di.IntegrityConfig(orb_max_group=3))
+    sizes = Counter(capped.group_of)
+    assert max(sizes.values()) <= 3 and capped.stats["orb"]["skipped_group_cap"] > 0
+    assert all(capped.keep)  # the cap only limits grouping, nothing is dropped
+    assert free.stats["orb"]["applied"] >= 1 and free.stats["orb"]["skipped_group_cap"] == 0
 
 
 def test_orb_groups_are_deterministic_and_independent_of_input_order(tmp_path):

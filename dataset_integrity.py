@@ -77,6 +77,7 @@ class IntegrityConfig:
     orb_top_k: int = 6  # max candidate partners verified per image
     orb_min_inliers: int = 12  # RANSAC homography inliers to call two images the same photo
     orb_min_coverage: float = 0.02  # min fraction of a frame spanned by the inliers
+    orb_max_group: int = 30  # ORB links may not build a group larger than this (no mega-groups)
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -471,8 +472,9 @@ def _orb_verify(a: Tuple[Any, ...], b: Tuple[Any, ...], mirrored: bool, ransac_p
 
 def orb_link_pairs(
     paths: Sequence[str], is_linked: Callable[[int, int], bool], cfg: "IntegrityConfig", workers: int = 0
-) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
-    """Index pairs of ``paths`` that show the same photo despite crops, watermarks or recolouring.
+) -> Tuple[List[Tuple[int, int, int]], Dict[str, Any]]:
+    """Pairs ``(i, j, inliers)`` of ``paths`` that show the same photo despite crops, watermarks
+    or recolouring, strongest evidence first.
 
     CPU only (OpenCV ORB). The result is meant for GROUPING (keep both images in one split),
     never for dropping files. Deterministic for a given OpenCV build.
@@ -492,11 +494,12 @@ def orb_link_pairs(
     candidates = _orb_candidates(res, n, cfg.orb_min_votes, cfg.orb_top_k, is_linked)
     stats["candidates"] = len(candidates)
     ransac_px = max(2.0, 0.01 * cfg.orb_size)
-    linked: List[Tuple[int, int]] = []
+    linked: List[Tuple[int, int, int]] = []
     for i, j, mirrored, _votes in candidates:
         inliers, coverage = _orb_verify(res[i], res[j], mirrored, ransac_px)
         if inliers >= cfg.orb_min_inliers and coverage >= cfg.orb_min_coverage:
-            linked.append((i, j))
+            linked.append((i, j, inliers))
+    linked.sort(key=lambda link: (-link[2], link[0], link[1]))
     stats["linked"] = len(linked)
     return linked, stats
 
@@ -691,8 +694,22 @@ def build_groups(
             cfg,
             workers=workers,
         )
-        for a, b in linked:
-            ufg.union(kept_ranks[a], kept_ranks[b])
+        # strongest links first; a link that would build a group above the cap is skipped, so a
+        # static scene (same camera, different vehicle) or a template family cannot chain thousands
+        # of images into one unsplittable group
+        size = Counter(ufg.find(r) for r in kept_ranks)
+        applied = skipped = 0
+        for a, b, _inliers in linked:
+            ra, rb = ufg.find(kept_ranks[a]), ufg.find(kept_ranks[b])
+            if ra == rb:
+                continue
+            if size[ra] + size[rb] > cfg.orb_max_group:
+                skipped += 1
+                continue
+            ufg.union(ra, rb)
+            size[ufg.find(ra)] = size.pop(ra) + size.pop(rb)
+            applied += 1
+        stats["orb"].update({"applied": applied, "skipped_group_cap": skipped})
 
     def relabel(uf: _UnionFind) -> List[int]:
         ids: Dict[int, int] = {}
