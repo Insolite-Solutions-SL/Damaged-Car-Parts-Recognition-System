@@ -21,3 +21,5 @@ __pycache__/
 *.zip
 M_TEST
 *.pt
+# Test caches
+.pytest_cache/

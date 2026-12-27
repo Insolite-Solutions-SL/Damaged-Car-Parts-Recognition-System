@@ -26,37 +26,104 @@ import argparse
 import yaml
 import re
 import random
+import dataclasses
 from tqdm import tqdm
 from collections import defaultdict, Counter
 
-# Caminos por defecto
-DEFAULT_CONFIG_PATH = 'configs/extended_mapping.yaml'
+import dataset_integrity as di
 
-# Esta es la configuración mínima por defecto que se utilizará solo si no se encuentra el archivo de configuración
-# La configuración principal debe estar en el archivo YAML
+# Default config, resolved from this file so that it does not depend on the working directory.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'configs', 'extended_mapping.yaml')
+
+# Fallback target classes for the legacy single-dataset helpers when the caller passes none.
+# The authoritative list (names AND order) lives in configs/extended_mapping.yaml.
 DEFAULT_TARGET_CLASSES = [
     "damaged door", "damaged window", "damaged headlight",
     "damaged mirror", "dent", "damaged hood",
     "damaged bumper", "damaged wind shield"
 ]
 
-# Mapeo mínimo por defecto (solo se usa si no hay archivo de configuración)
-DEFAULT_CLASS_MAPPING = {
-    "scratch": "dent",
-    "crack": "damaged window",
-    "collapse": "damaged door",
-    "breakage": "damaged bumper",
-    "depression": "dent",
-    "part_off": "damaged bumper",
-    "damage": "dent",
-    "door_damage": "damaged door",
-    "window_damage": "damaged window",
-    "light_damage": "damaged headlight",
-    "mirror_damage": "damaged mirror",
-    "hood_damage": "damaged hood",
-    "bumper_damage": "damaged bumper",
-    "windshield_damage": "damaged wind shield",
-}
+DROP = 'drop'  # literal used in the mapping config for "do not learn this class"
+
+
+def new_label_stats():
+    """Counters shared by every label-processing path (they end up in the integrity report)."""
+    return {
+        'box_lines': 0,
+        'polygon_converted': 0,
+        'mixed_files': 0,
+        'malformed_dropped': 0,
+        'zero_area_dropped': 0,
+        'class_out_of_range_dropped': 0,
+        'class_flow': Counter(),    # (source_class, target_class | None) -> instances
+        'class_counts': Counter(),  # target_class -> instances kept
+    }
+
+
+def read_label_lines(path):
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        return f.read().splitlines()
+
+
+def write_label_lines(path, lines):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + ('\n' if lines else ''))
+
+
+def remap_label_lines(lines, src_names, resolved, targets, stats):
+    """Normalise and remap the lines of one YOLO label file.
+
+    Every output line is a 5-token box: polygons are converted to their bounding box, so mixed
+    box+polygon files can no longer be misparsed by ultralytics. Malformed and zero-area lines,
+    classes outside the source's class list and classes mapped to ``None`` (not damage) or to an
+    unknown name are dropped and counted in ``stats``.
+
+    Args:
+        lines: label file lines.
+        src_names: class names of the source dataset (``None``/empty: ids are already indices
+            into ``targets``).
+        resolved: source class name -> target class name or ``None`` (drop). ``None`` means no
+            remapping: class ids are kept as they are.
+        targets: ordered target class names.
+        stats: dict from ``new_label_stats``.
+    """
+    boxes, st = di.normalize_label_lines(lines)
+    stats['box_lines'] += st['box']
+    stats['polygon_converted'] += st['polygon_converted']
+    stats['mixed_files'] += st['mixed_file']
+    stats['malformed_dropped'] += st['malformed']
+    stats['zero_area_dropped'] += st['zero_area']
+    targets = list(targets or [])
+    out = []
+    for cls, cx, cy, w, h in boxes:
+        if resolved is None:
+            limit = len(src_names) if src_names else (len(targets) if targets else None)
+            if limit is not None and cls >= limit:
+                stats['class_out_of_range_dropped'] += 1
+                continue
+            name = src_names[cls] if src_names else (targets[cls] if targets else f'class_{cls}')
+            new_id, target_name = cls, name
+        elif src_names:
+            if cls >= len(src_names):
+                stats['class_out_of_range_dropped'] += 1
+                continue
+            name = src_names[cls]
+            mapped = resolved.get(name, name)
+            if mapped is None or mapped not in targets:
+                stats['class_flow'][(name, None)] += 1
+                continue
+            new_id, target_name = targets.index(mapped), mapped
+        else:
+            if cls >= len(targets):
+                stats['class_out_of_range_dropped'] += 1
+                continue
+            name = targets[cls]
+            new_id, target_name = cls, name
+        stats['class_flow'][(name, target_name)] += 1
+        stats['class_counts'][target_name] += 1
+        out.append(di.format_yolo_box((new_id, cx, cy, w, h)))
+    return out
+
 
 def convert_bbox_coco_to_yolo(img_width, img_height, bbox):
     """
@@ -102,6 +169,8 @@ def get_class_id(category_id, categories, class_mapping, target_classes, allow_n
     
     # Usar mapeo personalizado para convertir a nuestras clases
     mapped_class = class_mapping.get(category_name, category_name)
+    if mapped_class is None:
+        return None  # explicitly dropped (not damage)
     
     # Si la clase mapeada está en nuestras clases objetivo, usarla
     if mapped_class in target_classes:
@@ -115,35 +184,152 @@ def get_class_id(category_id, categories, class_mapping, target_classes, allow_n
         
     return None  # Ignorar esta anotación
 
-def load_mapping_config(config_path):
+def validate_mapping_config(cfg):
+    """Check the structure of a mapping config; raise ``ValueError`` on the first inconsistency.
+
+    * ``target_classes`` is a non-empty list of unique names;
+    * every target is in ``target_classes`` or is the literal ``drop``;
+    * a source class appears in only one of ``class_mapping``, ``drop_classes`` and
+      ``decisions.*.sources``;
+    * every decision choice, and every per-source default, is a target or ``drop``.
     """
-    Carga la configuración de mapeo desde un archivo YAML.
-    
+    targets = cfg.get('target_classes')
+    if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
+        raise ValueError("target_classes must be a non-empty list of unique names")
+    allowed = set(targets) | {DROP}
+    class_mapping = cfg.get('class_mapping') or {}
+    drop_classes = cfg.get('drop_classes') or []
+    decisions = cfg.get('decisions') or {}
+
+    seen = {}
+
+    def claim(source, where):
+        if source in seen:
+            raise ValueError(
+                f"source class {source!r} is listed in more than one place ({seen[source]} and {where})")
+        seen[source] = where
+
+    for source, target in class_mapping.items():
+        claim(source, 'class_mapping')
+        if target not in allowed:
+            raise ValueError(f"class_mapping: target {target!r} of {source!r} is not a target class or 'drop'")
+    for source in drop_classes:
+        claim(source, 'drop_classes')
+    for name, decision in decisions.items():
+        choices = decision.get('choices') or []
+        bad = [c for c in choices if c not in allowed]
+        if not choices or bad:
+            raise ValueError(f"decision {name!r}: choice(s) {bad or choices!r} are not target classes or 'drop'")
+        for source, default in (decision.get('sources') or {}).items():
+            claim(source, f"decisions.{name}")
+            if default not in choices:
+                raise ValueError(
+                    f"decision {name!r}: default {default!r} of {source!r} is not one of its choices {choices}")
+
+
+def parse_decisions(pairs):
+    """Turn ``['glass=damaged wind shield', 'scratch=drop']`` into a dict."""
+    out = {}
+    for pair in pairs or []:
+        name, sep, choice = pair.partition('=')
+        if not sep or not name.strip() or not choice.strip():
+            raise ValueError(f"invalid --decision {pair!r}; expected NAME=CHOICE")
+        out[name.strip()] = choice.strip()
+    return out
+
+
+def load_mapping_config(config_path, decisions=None):
+    """Load the mapping config and resolve it.
+
     Args:
-        config_path (str): Ruta al archivo de configuración
-        
+        config_path: YAML file (see ``configs/extended_mapping.yaml``). A missing or malformed
+            file raises: there is no silent fallback mapping.
+        decisions: optional ``{decision_name: choice}`` overrides. A choice applies to every
+            source of that decision; without an override each source keeps its default.
+
     Returns:
-        tuple: (class_mapping, target_classes)
+        tuple: ``(resolved_mapping, target_classes)``. ``resolved_mapping`` maps a source class
+        name to a target class name, or to ``None`` when the class must be dropped (intact
+        parts, tyres and every ``drop`` choice).
     """
-    if not os.path.exists(config_path):
-        print(f"Archivo de configuración no encontrado: {config_path}")
-        print("Usando configuración por defecto.")
-        return DEFAULT_CLASS_MAPPING, DEFAULT_TARGET_CLASSES
-    
-    try:
-        with open(config_path, 'r') as f:
-            config = yaml.safe_load(f)
-        
-        class_mapping = config.get('class_mapping', DEFAULT_CLASS_MAPPING)
-        target_classes = config.get('target_classes', DEFAULT_TARGET_CLASSES)
-        
-        print(f"Configuración cargada de {config_path}")
-        return class_mapping, target_classes
-    
-    except Exception as e:
-        print(f"Error al cargar configuración: {e}")
-        print("Usando configuración por defecto.")
-        return DEFAULT_CLASS_MAPPING, DEFAULT_TARGET_CLASSES
+    with open(config_path, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_path}: expected a YAML mapping")
+    validate_mapping_config(config)
+
+    decisions = dict(decisions or {})
+    known = config.get('decisions') or {}
+    for name, choice in decisions.items():
+        if name not in known:
+            raise ValueError(f"unknown decision {name!r}; available: {sorted(known)}")
+        if choice not in known[name]['choices']:
+            raise ValueError(
+                f"{choice!r} is not a valid choice for decision {name!r}; choose from {known[name]['choices']}")
+
+    resolved = dict(config.get('class_mapping') or {})
+    for source in config.get('drop_classes') or []:
+        resolved[source] = None
+    for name, decision in known.items():
+        for source, default in (decision.get('sources') or {}).items():
+            choice = decisions.get(name, default)
+            resolved[source] = None if choice == DROP else choice
+    return resolved, list(config['target_classes'])
+
+
+def damage_dropped_sources(config_path, decisions=None):
+    """Source damage classes that a taxonomy decision drops (sorted).
+
+    Intact parts and tyres (``drop_classes``) are not damage and are never listed. Images that
+    contained one of these classes must not be kept as clean background: they would teach the
+    model that, for example, a crack is "no damage". ``decisions`` are the ``--decision`` overrides.
+    """
+    with open(config_path, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    validate_mapping_config(config)
+    known = config.get('decisions') or {}
+    decisions = dict(decisions or {})
+    for name, choice in decisions.items():
+        if name not in known:
+            raise ValueError(f"unknown decision {name!r}; available: {sorted(known)}")
+        if choice not in known[name]['choices']:
+            raise ValueError(
+                f"{choice!r} is not a valid choice for decision {name!r}; choose from {known[name]['choices']}")
+    dropped = []
+    for name, decision in known.items():
+        for source, default in (decision.get('sources') or {}).items():
+            if decisions.get(name, default) == DROP:
+                dropped.append(source)
+    return sorted(dropped)
+
+
+def unknown_source_classes(names, resolved, targets):
+    """Source class names that the mapping does not mention (in input order).
+
+    A name that is already a target class is accepted as is (an already-unified dataset).
+    """
+    return [n for n in names if n not in resolved and n not in targets]
+
+
+def check_source_classes(sources, resolved, targets, allow_unmapped=False):
+    """Fail, listing every unknown name of every source, before anything is written.
+
+    Args:
+        sources: ``{source_tag: [class names]}``.
+        allow_unmapped: only warn; unknown classes are then dropped like ``drop`` classes.
+    """
+    problems = {tag: unknown_source_classes(names, resolved, targets) for tag, names in sources.items()}
+    problems = {tag: names for tag, names in problems.items() if names}
+    if not problems:
+        return
+    detail = '; '.join(f"{tag}: {names}" for tag, names in problems.items())
+    if allow_unmapped:
+        print(f"WARNING: unmapped source classes will be dropped ({detail})")
+        return
+    raise ValueError(
+        f"unmapped source classes ({detail}). Add them to configs/extended_mapping.yaml "
+        "(class_mapping or drop_classes) or pass --allow-unmapped to drop them.")
+
 
 def convert_dataset(coco_dir, output_dir, class_mapping, target_classes, split_config=None, allow_new_classes=False, include_empty=False):
     """
@@ -411,7 +597,7 @@ names: {target_classes}
     
     return stats
 
-def convert_coco_to_yolo(coco_dir, output_dir, class_mapping=None, target_classes=None, sample_size=0):
+def convert_coco_to_yolo(coco_dir, output_dir, class_mapping=None, target_classes=None, sample_size=0, seed=0):
     """
     Convierte un dataset en formato COCO a formato YOLO.
     
@@ -611,7 +797,7 @@ def convert_coco_to_yolo(coco_dir, output_dir, class_mapping=None, target_classe
         
         # Limitar número de imágenes si es necesario
         if sample_size > 0 and len(image_ids) > sample_size:
-            image_ids = random.sample(image_ids, sample_size)
+            image_ids = random.Random(seed).sample(image_ids, sample_size)
         
         # Mostrar progreso
         for image_id in tqdm(image_ids, desc=f"Procesando {split}", unit="img"):
@@ -702,197 +888,338 @@ def convert_coco_to_yolo(coco_dir, output_dir, class_mapping=None, target_classe
         'class_counts': dict(class_counts)
     }
 
-def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_config=None, use_remapping=False):
+SPLITS = ('train', 'valid', 'test')
+MANIFEST_HEADER = ['out_path', 'source', 'source_split', 'source_path', 'md5', 'phash_hex',
+                   'group_id', 'split', 'status', 'reason']
+
+
+def _class_names(names):
+    """data.yaml ``names`` (list or {id: name}) as an ordered list."""
+    if isinstance(names, dict):
+        return [names[k] for k in sorted(names, key=int)]
+    return list(names)
+
+
+def _read_source_names(source_dir):
+    yaml_file = os.path.join(source_dir, 'data.yaml')
+    if not os.path.isfile(yaml_file):
+        raise ValueError(f"{source_dir}: data.yaml with class names is required")
+    with open(yaml_file, 'r', encoding='utf-8') as f:
+        data = yaml.safe_load(f) or {}
+    if 'names' not in data:
+        raise ValueError(f"{yaml_file}: no 'names' entry")
+    return _class_names(data['names'])
+
+
+def _source_tags(input_dirs, source_names):
+    """Unique, filename-safe tag per source (explicit names or the sanitised directory name)."""
+    if source_names:
+        tags = list(source_names)
+        if len(tags) != len(input_dirs):
+            raise ValueError("--source-names must give one name per input directory")
+    else:
+        tags = [os.path.basename(os.path.normpath(d)) for d in input_dirs]
+    tags = [re.sub(r'[^A-Za-z0-9._-]', '_', t) for t in tags]
+    if len(set(tags)) != len(tags) or not all(tags):
+        raise ValueError(f"source names must be unique and non-empty, got {tags}")
+    return tags
+
+
+def _collect_items(tags, input_dirs, include_unlabeled):
+    """Images of every source as ``di.Item`` objects, plus their label paths and skip counters.
+
+    Standard (``<split>/images``, ``val`` accepted), inverted (``images/<split>``) and flat
+    (``images/`` + ``labels/``) layouts are read. A source that contributes no image is an error:
+    it would otherwise silently vanish from the dataset.
     """
-    Fusiona múltiples datasets YOLO en uno solo.
-    
+    items, label_paths = [], {}
+    inputs = {}
+    for tag, source_dir in zip(tags, input_dirs):
+        found = di.discover_yolo_layout(source_dir, SPLITS)
+        info = {'path': os.path.abspath(source_dir), 'layout': found.layout, 'images': 0,
+                'without_label_skipped': 0, 'unreadable': 0}
+        if found.unrecognized:
+            info['unrecognized_dirs'] = found.unrecognized
+            print(f"WARNING: source {tag!r}: image folders not recognised as a split are ignored: {found.unrecognized}")
+        for split, img_path, label in found.entries:
+            if label is None and not include_unlabeled:
+                info['without_label_skipped'] += 1
+                continue
+            info['images'] += 1
+            label_paths[len(items)] = label
+            items.append(di.Item(tag, split, img_path))
+        if info['images'] == 0:
+            hint = ''
+            if found.entries:
+                hint = (f" ({info['without_label_skipped']} images were found but none has a label file; "
+                        "use --include-unlabeled to keep them as background)")
+            elif found.unrecognized:
+                hint = f" (image folders not recognised as a split: {found.unrecognized})"
+            raise ValueError(
+                f"source {tag!r} ({source_dir}) contributes 0 images{hint}. Expected <split>/images, "
+                "images/<split> or a flat images/ + labels/ layout, with train/valid(val)/test split names.")
+        inputs[tag] = info
+    return items, label_paths, inputs
+
+
+def _output_names(items, kept):
+    """Output file name per kept item: ``<source>__<file>``; clashes get the source split too."""
+    proposed = {i: f"{items[i].source}__{items[i].filename}" for i in kept}
+    count = Counter(proposed.values())
+    for i in kept:
+        if count[proposed[i]] > 1:
+            proposed[i] = f"{items[i].source}__{items[i].split}__{items[i].filename}"
+    return proposed
+
+
+def _drop_damage_images(readable, live, grouping, per_item, labels, classes):
+    """Remove images (and all copies of their photo) that contained a dropped damage class.
+
+    Runs after deduplication and before the split. Returns the numbers for the report.
+    """
+    classes = set(classes or [])
+    info = {'policy': 'drop_image' if classes else 'background', 'classes': sorted(classes), 'images_dropped': 0,
+            'directly_flagged': 0, 'copies_dropped_with_photo': 0, 'by_class': {}, 'background_only': 0,
+            'with_other_boxes': 0}
+    if not classes:
+        return info
+    hits = {}
+    for k in range(len(readable)):
+        found = {name for (name, target) in per_item[live[k]][0]['class_flow'] if target is None and name in classes}
+        if found:
+            hits[k] = found
+    photo_hits = {}
+    for k, found in hits.items():
+        photo_hits.setdefault(grouping.photo_of[k], set()).update(found)
+    for k in range(len(readable)):
+        if not grouping.keep[k] or grouping.photo_of[k] not in photo_hits:
+            continue
+        direct = k in hits
+        grouping.keep[k] = False
+        grouping.drop_reason[k] = 'damage_class_dropped:' + ','.join(sorted(photo_hits[grouping.photo_of[k]]))
+        info['images_dropped'] += 1
+        if direct:
+            info['directly_flagged'] += 1
+            for name in hits[k]:
+                info['by_class'][name] = info['by_class'].get(name, 0) + 1
+            info['background_only' if not labels[live[k]] else 'with_other_boxes'] += 1
+        else:
+            info['copies_dropped_with_photo'] += 1
+    info['by_class'] = dict(sorted(info['by_class'].items()))
+    return info
+
+
+def merge_datasets(input_dirs, output_dir, class_mapping, target_classes, split_config=None, use_remapping=False,
+                   *, source_names=None, integrity=None, keep_emptied=True, include_unlabeled=False,
+                   overwrite=False, workers=0, allow_unmapped=False, report_extras=None, drop_image_classes=None):
+    """Merge several YOLO datasets into one leakage-free dataset.
+
+    Images are fingerprinted (MD5 + perceptual hash), cross-source copies are dropped, and the
+    remaining images are split by *group* (every augmentation or copy of a photo stays in one
+    split) with a seeded, order-independent assignment. Inputs are never modified; the output
+    gets ``<split>/images|labels``, ``data.yaml``, ``splits/*.txt``, ``manifest.csv`` and
+    ``integrity_report.json``.
+
     Args:
-        input_dirs (list): Lista de directorios con datasets YOLO
-        output_dir (str): Directorio donde se guardará el dataset fusionado
-        class_mapping (dict): Diccionario de mapeo de clases
-        target_classes (list): Lista de clases objetivo
-        split_config (dict): Configuración de splits (opcional)
-        use_remapping (bool): Si aplicar remapeo a los IDs de clase
+        input_dirs: YOLO datasets (``<split>/images``, ``<split>/labels``, ``data.yaml``). Feed RAW
+            sources: pre-mapped copies would bake the mapping in before this tool can validate it.
+        output_dir: new (or previously generated, with ``overwrite``) directory.
+        class_mapping: resolved mapping from ``load_mapping_config``.
+        target_classes: ordered target class names.
+        split_config: ``{'train': .., 'valid': .., 'test': ..}`` ratios (``resplit`` mode).
+        use_remapping: map source classes to ``target_classes``; required unless every source has
+            identical ``names``.
+        source_names: one tag per input; defaults to the sanitised directory names.
+        integrity: ``dataset_integrity.IntegrityConfig`` (seed, thresholds, split mode, priority).
+        keep_emptied: keep images whose boxes were all removed by the mapping as background.
+        include_unlabeled: keep images without a label file as background.
+        overwrite: replace the generated files of a previous run in ``output_dir``.
+        workers: processes used for fingerprinting (0 = serial).
+        allow_unmapped: drop unknown source classes instead of failing.
+        report_extras: extra entries for ``params`` in the report.
+        drop_image_classes: source class names (damage classes dropped by a decision, see
+            ``damage_dropped_sources``). Every image that contained one, and every copy of that
+            photo, is left out instead of being kept as background. ``None``/empty: off.
+
+    Returns:
+        dict: legacy-style statistics plus the full ``report``.
     """
-    # Crear directorio de salida
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Crear estructura de directorios para YOLO
-    for split in ['train', 'valid', 'test']:
+    input_dirs = [str(d) for d in input_dirs]
+    if not input_dirs:
+        raise ValueError("at least one input dataset is required")
+    cfg = dataclasses.replace(integrity) if integrity else di.IntegrityConfig()
+    if split_config:
+        cfg.ratios = tuple(split_config[name] for name in SPLITS)
+    tags = _source_tags(input_dirs, source_names)
+    if not cfg.source_priority:
+        cfg.source_priority = list(tags)
+    for rule_source, _pattern, rule_name in cfg.family_rules:
+        if rule_source != '*' and rule_source not in tags:
+            raise ValueError(f"family rule {rule_name!r} refers to unknown source {rule_source!r}; sources: {tags}")
+
+    # classes first: nothing is touched on disk before this passes
+    src_classes = {tag: _read_source_names(d) for tag, d in zip(tags, input_dirs)}
+    targets = list(target_classes or [])
+    if use_remapping:
+        if not class_mapping or not targets:
+            raise ValueError("use_remapping needs a class mapping and target classes")
+        check_source_classes(src_classes, class_mapping, targets, allow_unmapped)
+        resolved = class_mapping
+    else:
+        if len({tuple(v) for v in src_classes.values()}) > 1:
+            raise ValueError("sources have different class names: use --use-remapping to unify them")
+        resolved = None
+        targets = next(iter(src_classes.values()))
+    if not overwrite:
+        di.check_output_dir(output_dir, input_dirs, overwrite=False)
+
+    print("Collecting images...")
+    items, label_paths, inputs = _collect_items(tags, input_dirs, include_unlabeled)
+
+    # labels of every image (kept or not): needed to find images emptied by the mapping
+    labels, per_item = {}, {}
+    for i, item in enumerate(items):
+        stats_i = new_label_stats()
+        lines = read_label_lines(label_paths[i]) if label_paths[i] else []
+        labels[i] = remap_label_lines(lines, src_classes[item.source], resolved, targets, stats_i)
+        per_item[i] = (stats_i, bool([ln for ln in lines if ln.strip()]) and not labels[i])
+    emptied = {i for i, (_, was_emptied) in per_item.items() if was_emptied}
+    candidates = [i for i in range(len(items)) if keep_emptied or i not in emptied]
+
+    print(f"Fingerprinting {len(candidates)} images...")
+    work = [items[i] for i in candidates]
+    readable, unreadable = di.fingerprint_items(work, workers=workers)
+    for it in unreadable:
+        inputs[it.source]['unreadable'] += 1
+    for tag in tags:
+        if inputs[tag]['unreadable'] == inputs[tag]['images']:
+            raise ValueError(f"source {tag!r} contributes 0 readable images ({inputs[tag]['images']} unreadable)")
+    index_of = {id(items[i]): i for i in candidates}
+    live = [index_of[id(it)] for it in readable]            # indices into `items`, in `readable` order
+
+    grouping = di.build_groups(readable, cfg, workers=workers)
+    damage_drop = _drop_damage_images(readable, live, grouping, per_item, labels, drop_image_classes)
+    split_of_local = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS,
+                                      max_group_size=cfg.max_group_size)
+    leakage = di.leakage_report(readable, split_of_local, cfg)
+    leaked = {s: r for s, r in leakage.items() if r['any'] > 0}
+    if leaked:
+        raise RuntimeError(f"BUG: the split leaks between train and held-out sets: {leaked}")
+
+    kept_local = sorted(split_of_local, key=lambda k: readable[k].sort_key)
+    names = _output_names(readable, kept_local)
+    kept_global = {k: live[k] for k in kept_local}
+
+    di.check_output_dir(output_dir, input_dirs, overwrite)
+    for split in SPLITS:
         os.makedirs(os.path.join(output_dir, split, 'images'), exist_ok=True)
         os.makedirs(os.path.join(output_dir, split, 'labels'), exist_ok=True)
-    
-    # Estadísticas
-    stats = {
-        'total_images': 0,
-        'total_annotations': 0,
-        'class_counts': defaultdict(int),
-        'splits': {'train': 0, 'valid': 0, 'test': 0}
-    }
-    
-    print("Iniciando la fusión de datasets...")
-    
-    # Recopilar todas las imágenes y etiquetas
-    all_image_paths = []
-    
-    for source_dir in input_dirs:
-        print(f"Procesando dataset: {source_dir}")
-        
-        # Cargar clases originales si están disponibles
-        orig_classes = []
-        yaml_file = os.path.join(source_dir, 'data.yaml')
-        if os.path.exists(yaml_file):
-            try:
-                with open(yaml_file, 'r') as f:
-                    yaml_data = yaml.safe_load(f)
-                    if 'names' in yaml_data:
-                        orig_classes = yaml_data['names']
-                        print(f"  - Clases cargadas: {orig_classes}")
-            except Exception as e:
-                print(f"  - Error al cargar {yaml_file}: {e}")
-        
-        # Buscar imágenes en el directorio
-        for split in ['train', 'valid', 'test']:
-            split_img_dir = os.path.join(source_dir, split, 'images')
-            split_lbl_dir = os.path.join(source_dir, split, 'labels')
-            
-            if not os.path.exists(split_img_dir) or not os.path.isdir(split_img_dir):
-                continue
-                
-            img_count = 0
-            for img_file in os.listdir(split_img_dir):
-                if img_file.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp')):
-                    img_path = os.path.join(split_img_dir, img_file)
-                    label_file = os.path.splitext(img_file)[0] + '.txt'
-                    label_path = os.path.join(split_lbl_dir, label_file)
-                    
-                    if os.path.exists(label_path):
-                        all_image_paths.append((img_path, label_path, orig_classes))
-                        img_count += 1
-            
-            print(f"  - Split {split}: {img_count} imágenes")
-    
-    # Mezclar aleatoriamente las imágenes para tener una distribución equilibrada
-    random.shuffle(all_image_paths)
-    
-    # Si no se definen proporciones, usar los valores predeterminados
-    if split_config is None:
-        split_config = {'train': 0.7, 'valid': 0.2, 'test': 0.1}
-    
-    # Calcular división de los conjuntos
-    n_images = len(all_image_paths)
-    n_train = int(n_images * split_config['train'])
-    n_val = int(n_images * split_config['valid'])
-    # El resto va a test
-    
-    print(f"\nTotal de imágenes encontradas: {n_images}")
-    print(f"Distribución: Train={n_train}, Valid={n_val}, Test={n_images - n_train - n_val}")
-    
-    # Asignar imágenes a los splits
-    splits = ['train'] * n_train + ['valid'] * n_val + ['test'] * (n_images - n_train - n_val)
-    assert len(splits) == n_images, "Error en la división de conjuntos"
-    
-    # Copiar imágenes y etiquetas a la estructura correspondiente
-    for i, (img_path, label_path, orig_classes) in enumerate(tqdm(all_image_paths, desc="Combinando datasets")):
-        split = splits[i]
-        img_file = os.path.basename(img_path)
-        label_file = os.path.basename(label_path)
-        
-        # Destinos
-        img_dest = os.path.join(output_dir, split, 'images', img_file)
-        label_dest = os.path.join(output_dir, split, 'labels', label_file)
-        
-        # Copiar imagen
-        shutil.copy2(img_path, img_dest)
-        
-        # Procesar etiqueta
-        if use_remapping and class_mapping and orig_classes:
-            # Leer etiqueta original
-            with open(label_path, 'r') as f:
-                lines = f.readlines()
-            
-            remapped_lines = []
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                    try:
-                        class_id = int(parts[0])
-                        
-                        # Remapear clase si está dentro del rango de clases original
-                        if class_id < len(orig_classes):
-                            class_name = orig_classes[class_id]
-                            mapped_name = class_mapping.get(class_name, class_name)
-                            
-                            if mapped_name in target_classes:
-                                new_class_id = target_classes.index(mapped_name)
-                                parts[0] = str(new_class_id)
-                                remapped_lines.append(' '.join(parts) + '\n')
-                                stats['class_counts'][mapped_name] += 1
-                                stats['total_annotations'] += 1
-                            else:
-                                # Ignorar clases que no están en nuestro target
-                                continue
-                        else:
-                            # Si está fuera del rango, mantener la clase tal cual
-                            remapped_lines.append(line)
-                            stats['class_counts'][f"class_{class_id}"] += 1
-                            stats['total_annotations'] += 1
-                    
-                    except ValueError:
-                        continue
-            
-            # Guardar etiqueta remapeada
-            with open(label_dest, 'w') as f:
-                f.writelines(remapped_lines)
+    os.makedirs(os.path.join(output_dir, 'splits'), exist_ok=True)
+
+    totals = new_label_stats()
+    class_hist = {s: Counter() for s in SPLITS}
+    no_boxes = {s: 0 for s in SPLITS}
+    split_lists = {s: [] for s in SPLITS}
+    flow = Counter()
+    for k in tqdm(kept_local, desc="Writing dataset", disable=None):
+        item, split, gi = readable[k], split_of_local[k], kept_global[k]
+        out_name = names[k]
+        shutil.copyfile(item.path, os.path.join(output_dir, split, 'images', out_name))
+        write_label_lines(os.path.join(output_dir, split, 'labels', os.path.splitext(out_name)[0] + '.txt'), labels[gi])
+        split_lists[split].append(f"{split}/images/{out_name}")
+        stats_i = per_item[gi][0]
+        for key in ('box_lines', 'polygon_converted', 'mixed_files', 'malformed_dropped',
+                    'zero_area_dropped', 'class_out_of_range_dropped'):
+            totals[key] += stats_i[key]
+        for (src_cls, tgt), n in stats_i['class_flow'].items():
+            flow[(item.source, src_cls, tgt)] += n
+        for line in labels[gi]:
+            class_hist[split][targets[int(line.split()[0])]] += 1
+        no_boxes[split] += 0 if labels[gi] else 1
+
+    for split in SPLITS:
+        with open(os.path.join(output_dir, 'splits', f'{split}.txt'), 'w', encoding='utf-8') as f:
+            f.write(''.join(f"{p}\n" for p in sorted(split_lists[split])))
+
+    abs_out = os.path.abspath(output_dir)
+    with open(os.path.join(output_dir, 'data.yaml'), 'w', encoding='utf-8') as f:
+        yaml.safe_dump({'path': abs_out, 'train': 'train/images', 'val': 'valid/images', 'test': 'test/images',
+                        'nc': len(targets), 'names': list(targets)}, f, sort_keys=False, allow_unicode=True)
+
+    # manifest: every readable image, kept or dropped
+    rows = []
+    for k in sorted(range(len(readable)), key=lambda q: readable[q].sort_key):
+        item = readable[k]
+        base = [item.source, item.split, item.path, item.md5, f"{item.phash:016x}", grouping.group_of[k]]
+        if k in split_of_local:
+            rel = f"{split_of_local[k]}/images/{names[k]}"
+            rows.append([rel] + base + [split_of_local[k], 'kept', ''])
         else:
-            # Copiar etiqueta sin remapear
-            shutil.copy2(label_path, label_dest)
-            
-            # Contar clases aunque no remapeemos
-            with open(label_path, 'r') as f:
-                lines = f.readlines()
-            
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 5:
-                    try:
-                        class_id = int(parts[0])
-                        class_name = f"class_{class_id}"
-                        if orig_classes and class_id < len(orig_classes):
-                            class_name = orig_classes[class_id]
-                        stats['class_counts'][class_name] += 1
-                        stats['total_annotations'] += 1
-                    except ValueError:
-                        continue
-        
-        stats['total_images'] += 1
-        stats['splits'][split] += 1
-    
-    # Crear archivo data.yaml
-    yaml_content = {
-        'train': './train/images',
-        'val': './valid/images',
-        'test': './test/images',
-        'nc': len(target_classes) if target_classes else len(set([k for k in stats['class_counts'].keys() if not k.startswith('class_')])),
-        'names': target_classes if target_classes else sorted([k for k in stats['class_counts'].keys() if not k.startswith('class_')])
+            status = 'dropped_damage_class' if grouping.drop_reason[k].startswith('damage_class_dropped') else 'dropped_dup'
+            rows.append([''] + base + ['', status, grouping.drop_reason[k]])
+    for i in sorted(emptied, key=lambda q: items[q].sort_key):
+        if not keep_emptied:
+            it = items[i]
+            rows.append(['', it.source, it.split, it.path, '', '', '', '', 'dropped_emptied', 'all boxes removed by the mapping'])
+    di.write_csv(os.path.join(output_dir, 'manifest.csv'), MANIFEST_HEADER, rows)
+
+    # informational: same photo, different class sets
+    def class_set(k):
+        return tuple(sorted({int(line.split()[0]) for line in labels[live[k]]}))
+    conflicts = di.find_label_conflicts(readable, grouping, class_set)
+    split_counts = {s: len(split_lists[s]) for s in SPLITS}
+    size_hist = grouping.stats['group_size_hist']
+    report = {
+        'params': dict(cfg.to_dict(), source_names=tags, split_names=list(SPLITS), use_remapping=bool(use_remapping),
+                       keep_emptied=keep_emptied, include_unlabeled=include_unlabeled, allow_unmapped=allow_unmapped,
+                       tool_version=di.__version__, **(report_extras or {})),
+        'inputs': inputs,
+        'labels': {
+            'box_lines': totals['box_lines'], 'polygon_converted': totals['polygon_converted'],
+            'mixed_files': totals['mixed_files'], 'malformed_dropped': totals['malformed_dropped'],
+            'zero_area_dropped': totals['zero_area_dropped'],
+            'class_out_of_range_dropped': totals['class_out_of_range_dropped'],
+        },
+        'class_flow': [{'source': s, 'source_class': c, 'target': t, 'count': n}
+                       for (s, c, t), n in sorted(flow.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2])))],
+        'dedup': {
+            'dropped_total': grouping.stats['dropped_total'],
+            'dropped_by_source': grouping.stats['dropped_by_source'],
+            'cross_source_stem_groups': grouping.stats['cross_source_stem_groups'],
+            'cross_source_near_identical_links': grouping.stats['cross_source_near_identical_links'],
+            'exact_md5_extra_files': grouping.stats['exact_md5_extra_files'],
+        },
+        'groups': {'count': grouping.stats['groups'], 'max_size': grouping.stats['max_group_size'], 'size_hist': size_hist,
+                   'orb': grouping.stats['orb'], 'mirror_unconfirmed_grouped': grouping.stats['phash_mirror_unconfirmed'],
+                   'families': grouping.stats['families'],
+                   'oversize': di.oversize_report(readable, grouping, cfg.max_group_size)},
+        'split_counts': split_counts,
+        'class_hist': {s: dict(sorted(class_hist[s].items())) for s in SPLITS},
+        'images_without_boxes': no_boxes,
+        'emptied_by_mapping': sum(1 for k in kept_local if live[k] in emptied),
+        'damage_drop': damage_drop,
+        'label_conflicts': {'components': len(conflicts),
+                            'examples': [[readable[m].path for m in c['members']] for c in conflicts[:10]]},
+        'leakage': leakage,
     }
-    
-    yaml_path = os.path.join(output_dir, 'data.yaml')
-    with open(yaml_path, 'w') as f:
-        yaml.dump(yaml_content, f, default_flow_style=False)
-    
-    print("\nCombinación de datasets completada:")
-    print(f"- Train: {stats['splits']['train']} imágenes")
-    print(f"- Valid: {stats['splits']['valid']} imágenes") 
-    print(f"- Test: {stats['splits']['test']} imágenes")
-    print(f"Total: {stats['total_images']} imágenes")
-    print(f"Total de anotaciones: {stats['total_annotations']}")
-    
-    print("\nConteo de clases:")
-    for cls, count in sorted(stats['class_counts'].items(), key=lambda x: x[1], reverse=True):
-        print(f"- {cls}: {count}")
-    
-    return stats
+    with open(os.path.join(output_dir, di.REPORT_MARKER), 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=2, sort_keys=True, ensure_ascii=False)
+        f.write('\n')
+
+    print("\nMerge complete")
+    print(f"- images: {sum(split_counts.values())} ({split_counts}); dropped duplicates: {report['dedup']['dropped_total']} "
+          f"{report['dedup']['dropped_by_source']}")
+    print(f"- labels: {report['labels']}")
+    leak_text = ', '.join("%s: %d/%d" % (name, r['any'], r['n']) for name, r in leakage.items())
+    print(f"- leakage (held-out vs train): {leak_text}")
+    return {
+        'total_images': sum(split_counts.values()),
+        'total_annotations': sum(sum(h.values()) for h in class_hist.values()),
+        'class_counts': {c: sum(class_hist[s][c] for s in SPLITS) for c in {c for s in SPLITS for c in class_hist[s]}},
+        'splits': split_counts,
+        'report': report,
+    }
+
 
 def process_yolo_dataset(input_dir, output_dir, split, current_classes, class_mapping, target_classes, allow_new_classes=False, include_empty=False, sample_size=0):
     """
@@ -944,10 +1271,12 @@ def process_yolo_dataset(input_dir, output_dir, split, current_classes, class_ma
     os.makedirs(dst_lbl_dir, exist_ok=True)
     
     # Estadísticas
+    label_stats = new_label_stats()
     stats = {
         'total_images': 0,
         'total_annotations': 0,
-        'class_counts': defaultdict(int)
+        'class_counts': label_stats['class_counts'],
+        'labels': label_stats,
     }
     
     # Procesar cada imagen
@@ -963,48 +1292,13 @@ def process_yolo_dataset(input_dir, output_dir, split, current_classes, class_ma
         dst_img_path = os.path.join(dst_img_dir, img_file)
         shutil.copy2(img_path, dst_img_path)
         
-        # Si existe la etiqueta, procesarla
+        # Normalise labels: always 5-token boxes (polygons become their bounding box)
+        dst_label_path = os.path.join(dst_lbl_dir, label_file)
         if os.path.exists(label_path):
-            # Leer el archivo de etiquetas
-            with open(label_path, 'r') as f:
-                lines = f.readlines()
-            
-            remapped_lines = []
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                    try:
-                        class_id = int(parts[0])
-                        # Obtener nombre original y mapear a clase objetivo
-                        if current_classes and class_id < len(current_classes):
-                            class_name = current_classes[class_id]
-                            mapped_name = class_mapping.get(class_name, class_name)
-                            
-                            if mapped_name in target_classes:
-                                new_class_id = target_classes.index(mapped_name)
-                                parts[0] = str(new_class_id)
-                                remapped_lines.append(' '.join(parts) + '\n')
-                                stats['class_counts'][mapped_name] += 1
-                            else:
-                                # Ignorar clases que no están en nuestro target
-                                continue
-                        else:
-                            # Si no tenemos nombres para las clases originales, mantener el ID tal cual
-                            remapped_lines.append(line)
-                            stats['class_counts'][f"class_{class_id}"] += 1
-                    
-                    except ValueError:
-                        continue
-            
-            # Guardar anotaciones remapeadas
-            dst_label_path = os.path.join(dst_lbl_dir, label_file)
-            with open(dst_label_path, 'w') as f:
-                f.write('\n'.join(remapped_lines))
+            write_label_lines(dst_label_path, remap_label_lines(
+                read_label_lines(label_path), current_classes, class_mapping or None, target_classes, label_stats))
         else:
-            # Copiar etiqueta vacía
-            dst_label_path = os.path.join(dst_lbl_dir, label_file)
-            with open(dst_label_path, 'w') as f:
-                pass
+            write_label_lines(dst_label_path, [])
         
         stats['total_images'] += 1
     
@@ -1115,7 +1409,7 @@ def detect_dataset_structure(input_dir):
     
     return info
 
-def prepare_standard_structure(input_dir, output_dir, class_mapping, target_classes, sample_size=0):
+def prepare_standard_structure(input_dir, output_dir, class_mapping, target_classes, sample_size=0, seed=0):
     """
     Prepara un dataset con estructura no estándar (raw) para convertirlo al formato YOLO estándar.
     
@@ -1125,10 +1419,12 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
         class_mapping (dict): Mapeo de clases
         target_classes (list): Lista de clases objetivo
         sample_size (int): Número de imágenes a incluir por split (0 = todas)
+        seed (int): Seed of the random split/shuffle (deterministic output)
         
     Returns:
         dict: Estadísticas del proceso
     """
+    rng = random.Random(seed)
     print(f"\n=== Preparando dataset {input_dir} a estructura YOLO estándar ===")
     
     # Detectar la estructura del dataset
@@ -1152,7 +1448,10 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
         os.makedirs(os.path.join(output_dir, split, 'labels'), exist_ok=True)
     
     total_images = 0
-    class_counts = Counter()
+    label_stats = new_label_stats()
+    class_counts = label_stats['class_counts']
+    src_classes = structure_info.get('structure', {}).get('classes')
+    resolved_mapping = class_mapping or None
     
     # Si no tenemos clases objetivo y tenemos información de clases en el dataset, usarlas
     if target_classes is None and 'classes' in structure_info.get('structure', {}):
@@ -1186,7 +1485,7 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                 
                 if os.path.exists(label_path):
                     # Distribuir en train, valid, test según ratios 70/20/10
-                    rand = random.random()
+                    rand = rng.random()
                     if rand < 0.7:
                         split = 'train'
                     elif rand < 0.9:
@@ -1200,7 +1499,7 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
             return None
         
         # Mezclar aleatoriamente las imágenes
-        random.shuffle(images_paths)
+        rng.shuffle(images_paths)
         
         # Limitar número de imágenes si es necesario
         if sample_size > 0 and len(images_paths) > sample_size:
@@ -1219,66 +1518,9 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
             # Copiar imagen
             shutil.copy2(img_path, img_dest)
             
-            # Si queremos remapear las clases al copiar
-            if class_mapping and os.path.exists(label_path):
-                # Leer el archivo de etiquetas
-                with open(label_path, 'r') as f:
-                    lines = f.readlines()
-                
-                remapped_lines = []
-                for line in lines:
-                    parts = line.strip().split()
-                    if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                        try:
-                            class_id = int(parts[0])
-                            # Si tenemos información de clases en el dataset
-                            if structure_info.get('structure', {}).get('classes') and class_id < len(structure_info['structure']['classes']):
-                                class_name = structure_info['structure']['classes'][class_id]
-                                mapped_name = class_mapping.get(class_name, class_name)
-                                
-                                if mapped_name in target_classes:
-                                    new_class_id = target_classes.index(mapped_name)
-                                    parts[0] = str(new_class_id)
-                                    remapped_lines.append(' '.join(parts) + '\n')
-                                    class_counts[mapped_name] += 1
-                                else:
-                                    # Ignorar clases que no están en nuestro target
-                                    continue
-                            else:
-                                # No tenemos información de clases, mantener el ID y contar genéricamente
-                                mapped_name = f"class_{class_id}"
-                                if class_id < len(target_classes):
-                                    mapped_name = target_classes[class_id]
-                                class_counts[mapped_name] += 1
-                                remapped_lines.append(line)
-                        except ValueError:
-                            continue
-                
-                # Guardar anotaciones remapeadas
-                with open(label_dest, 'w') as f:
-                    f.writelines(remapped_lines)
-            else:
-                # Copiar etiqueta sin modificar
-                shutil.copy2(label_path, label_dest)
-                
-                # Contar las clases en el archivo copiado aunque no las remapeemos
-                with open(label_path, 'r') as f:
-                    lines = f.readlines()
-                
-                for line in lines:
-                    parts = line.strip().split()
-                    if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                        try:
-                            class_id = int(parts[0])
-                            # Usar nombre de clase si está dentro del rango, o "class_X" si no
-                            if class_id < len(target_classes):
-                                class_name = target_classes[class_id]
-                            else:
-                                class_name = f"class_{class_id}"
-                            
-                            class_counts[class_name] += 1
-                        except ValueError:
-                            continue
+            # Normalise labels: always 5-token boxes (polygons become their bounding box)
+            write_label_lines(label_dest, remap_label_lines(
+                read_label_lines(label_path), src_classes, resolved_mapping, target_classes, label_stats))
             
             total_images += 1
     
@@ -1341,7 +1583,7 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                         image_label_pairs.append((img_path, label_path))
                 
                 # Mezclar aleatoriamente
-                random.shuffle(image_label_pairs)
+                rng.shuffle(image_label_pairs)
                 
                 # Dividir según proporciones
                 total = len(image_label_pairs)
@@ -1373,63 +1615,12 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                         # Copiar imagen
                         shutil.copy2(img_path, img_dest)
                         
-                        # Si existe la etiqueta, procesarla
+                        # Normalise labels: always 5-token boxes (polygons become their bounding box)
                         if os.path.exists(label_path):
-                            # Similar al procesamiento de etiquetas anterior, aplicando remapeo si es necesario
-                            if class_mapping:
-                                with open(label_path, 'r') as f:
-                                    lines = f.readlines()
-                                
-                                remapped_lines = []
-                                for line in lines:
-                                    parts = line.strip().split()
-                                    if len(parts) >= 5:
-                                        try:
-                                            class_id = int(parts[0])
-                                            if structure_info.get('structure', {}).get('classes') and class_id < len(structure_info['structure']['classes']):
-                                                class_name = structure_info['structure']['classes'][class_id]
-                                                mapped_name = class_mapping.get(class_name, class_name)
-                                                
-                                                if mapped_name in target_classes:
-                                                    new_class_id = target_classes.index(mapped_name)
-                                                    parts[0] = str(new_class_id)
-                                                    remapped_lines.append(' '.join(parts) + '\n')
-                                                    class_counts[mapped_name] += 1
-                                                else:
-                                                    # Ignorar clases que no están en nuestro target
-                                                    continue
-                                            else:
-                                                remapped_lines.append(line)
-                                                class_counts[f"class_{class_id}"] += 1
-                                        except ValueError:
-                                            continue
-                                
-                                with open(label_dest, 'w') as f:
-                                    f.writelines(remapped_lines)
-                            else:
-                                shutil.copy2(label_path, label_dest)
-                                # Contar las clases en el archivo copiado aunque no las remapeemos
-                                with open(label_path, 'r') as f:
-                                    lines = f.readlines()
-                                
-                                for line in lines:
-                                    parts = line.strip().split()
-                                    if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                                        try:
-                                            class_id = int(parts[0])
-                                            # Usar nombre de clase si está dentro del rango, o "class_X" si no
-                                            if class_id < len(target_classes):
-                                                class_name = target_classes[class_id]
-                                            else:
-                                                class_name = f"class_{class_id}"
-                                            
-                                            class_counts[class_name] += 1
-                                        except ValueError:
-                                            continue
+                            write_label_lines(label_dest, remap_label_lines(
+                                read_label_lines(label_path), src_classes, resolved_mapping, target_classes, label_stats))
                         else:
-                            # Crear archivo vacío
-                            with open(label_dest, 'w') as f:
-                                pass
+                            write_label_lines(label_dest, [])
                         
                         total_images += 1
         
@@ -1463,7 +1654,7 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                 
                 # Limitar si es necesario
                 if sample_size > 0 and len(img_files) > sample_size:
-                    img_files = random.sample(img_files, sample_size)
+                    img_files = rng.sample(img_files, sample_size)
                 
                 print(f"  Procesando {len(img_files)} imágenes")
                 
@@ -1479,63 +1670,12 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
                     # Copiar imagen
                     shutil.copy2(img_path, img_dest)
                     
-                    # Si existe la etiqueta, procesarla
+                    # Normalise labels: always 5-token boxes (polygons become their bounding box)
                     if os.path.exists(label_path):
-                        # Similar al procesamiento de etiquetas de arriba, aplicando remapeo si es necesario
-                        if class_mapping:
-                            with open(label_path, 'r') as f:
-                                lines = f.readlines()
-                            
-                            remapped_lines = []
-                            for line in lines:
-                                parts = line.strip().split()
-                                if len(parts) >= 5:
-                                    try:
-                                        class_id = int(parts[0])
-                                        if structure_info.get('structure', {}).get('classes') and class_id < len(structure_info['structure']['classes']):
-                                            class_name = structure_info['structure']['classes'][class_id]
-                                            mapped_name = class_mapping.get(class_name, class_name)
-                                            
-                                            if mapped_name in target_classes:
-                                                new_class_id = target_classes.index(mapped_name)
-                                                parts[0] = str(new_class_id)
-                                                remapped_lines.append(' '.join(parts) + '\n')
-                                                class_counts[mapped_name] += 1
-                                            else:
-                                                # Ignorar clases que no están en nuestro target
-                                                continue
-                                        else:
-                                            remapped_lines.append(line)
-                                            class_counts[f"class_{class_id}"] += 1
-                                    except ValueError:
-                                        continue
-                            
-                            with open(label_dest, 'w') as f:
-                                f.writelines(remapped_lines)
-                        else:
-                            shutil.copy2(label_path, label_dest)
-                            # Contar las clases en el archivo copiado aunque no las remapeemos
-                            with open(label_path, 'r') as f:
-                                lines = f.readlines()
-                            
-                            for line in lines:
-                                parts = line.strip().split()
-                                if len(parts) >= 5:  # formato YOLO: class_id x_center y_center width height
-                                    try:
-                                        class_id = int(parts[0])
-                                        # Usar nombre de clase si está dentro del rango, o "class_X" si no
-                                        if class_id < len(target_classes):
-                                            class_name = target_classes[class_id]
-                                        else:
-                                            class_name = f"class_{class_id}"
-                                        
-                                        class_counts[class_name] += 1
-                                    except ValueError:
-                                        continue
+                        write_label_lines(label_dest, remap_label_lines(
+                            read_label_lines(label_path), src_classes, resolved_mapping, target_classes, label_stats))
                     else:
-                        # Crear archivo vacío
-                        with open(label_dest, 'w') as f:
-                            pass
+                        write_label_lines(label_dest, [])
                     
                     total_images += 1
     
@@ -1557,15 +1697,19 @@ def prepare_standard_structure(input_dir, output_dir, class_mapping, target_clas
     for cls, count in sorted(class_counts.items(), key=lambda x: x[1], reverse=True):
         print(f"- {cls}: {count}")
     
-    return {'total_images': total_images, 'class_counts': class_counts}
+    return {'total_images': total_images, 'class_counts': class_counts, 'labels': label_stats}
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Dataset Processor Tool - Conversión y procesamiento avanzado de datasets")
     
     # Argumentos básicos
     parser.add_argument('--input-dir', type=str, help='Directorio de entrada con el dataset original')
     parser.add_argument('--output-dir', type=str, required=True, help='Directorio de salida para guardar el dataset procesado')
     parser.add_argument('--config', type=str, default=DEFAULT_CONFIG_PATH, help='Archivo de configuración YAML con el mapeo de clases')
+    parser.add_argument('--decision', action='append', default=[], metavar='NAME=CHOICE',
+                        help='Override a taxonomy decision of the config (repeatable), e.g. --decision scratch=drop')
+    parser.add_argument('--allow-unmapped', action='store_true',
+                        help='Drop source classes that the mapping does not list instead of failing')
     
     # Opciones de procesamiento
     parser.add_argument('--input-format', type=str, choices=['auto', 'coco', 'yolo', 'raw'], default='auto', help='Formato del dataset de entrada')
@@ -1581,10 +1725,43 @@ def main():
     parser.add_argument('--val-ratio', type=float, default=0.2, help='Proporción de imágenes para validación (para fusión)')
     parser.add_argument('--test-ratio', type=float, default=0.1, help='Proporción de imágenes para prueba (para fusión)')
     
-    args = parser.parse_args()
+    # Merge integrity options (feed RAW sources; the mapping is applied here)
+    parser.add_argument('--seed', type=int, default=0, help='Seed of every random choice (deterministic output)')
+    parser.add_argument('--split-mode', choices=['resplit', 'preserve'], default='resplit',
+                        help="resplit: regroup and re-split by photo group; preserve: keep the source splits, train wins")
+    parser.add_argument('--phash-threshold', type=int, default=4, help='Max perceptual-hash Hamming distance (of 64) to link two images')
+    parser.add_argument('--ncc-min', type=float, default=0.95, help='Min thumbnail correlation to call a link near-identical')
+    parser.add_argument('--no-mirror', action='store_true', help='Do not link horizontally mirrored copies')
+    parser.add_argument('--no-stem-links', action='store_true', help='Do not link images that share a Roboflow stem')
+    parser.add_argument('--no-stem-dedup', action='store_true', help='Group, but do not drop, cross-source copies that share a stem')
+    parser.add_argument('--family', action='append', default=[], metavar='[SOURCE:]NAME=REGEX',
+                        help='Files whose name matches REGEX are ONE group (fixed camera, template family, video). '
+                             'A (?P<family>...) group in REGEX gives one group per value. Repeatable')
+    parser.add_argument('--single-group-source', action='append', default=[], metavar='TAG',
+                        help='Treat the whole source TAG as one group (a fixed camera): its images never straddle splits')
+    parser.add_argument('--max-group-size', type=int, default=500,
+                        help='Groups larger than this are never split: with resplit they go whole to train')
+    parser.add_argument('--no-orb-link', action='store_true',
+                        help='Skip the ORB keypoint links that group crops / watermarked / recoloured copies (faster, leakier)')
+    parser.add_argument('--source-names', nargs='+', help='One short tag per --input-dirs entry (default: directory names)')
+    parser.add_argument('--source-priority', nargs='+', help='Source tags, first wins when the same photo appears in several')
+    parser.add_argument('--drop-emptied', action='store_true',
+                        help='Drop images whose boxes were all removed by the mapping (default: keep them as background)')
+    parser.add_argument('--damage-drop', choices=['image', 'background'], default='image',
+                        help="Images that contained a damage class dropped by a decision (e.g. crack): "
+                             "'image' (default) drops the image; 'background' keeps it with no box")
+    parser.add_argument('--include-unlabeled', action='store_true', help='Keep images without a label file as background')
+    parser.add_argument('--overwrite', action='store_true', help='Replace the generated files of a previous run in --output-dir')
+    parser.add_argument('--workers', type=int, default=min(8, os.cpu_count() or 1),
+                        help='Processes used to fingerprint images (0 = serial)')
     
-    # Cargar configuración de mapeo de clases
-    class_mapping, target_classes = load_mapping_config(args.config)
+    args = parser.parse_args(argv)
+    
+    # Load the class mapping (errors out on a missing/invalid config or an invalid --decision)
+    try:
+        class_mapping, target_classes = load_mapping_config(args.config, parse_decisions(args.decision))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
     
     if args.use_remapping:
         print(f"Mapeo de clases cargado desde: {args.config}")
@@ -1594,45 +1771,58 @@ def main():
     if args.merge_datasets:
         # Modo de fusión de datasets
         if not args.input_dirs or len(args.input_dirs) < 2:
-            print("Error: Para fusionar datasets, debe especificar --input-dirs con al menos dos directorios a combinar.")
-            return
-        
-        # Verificar que las proporciones sumen 1
+            parser.error("to merge datasets give --input-dirs with at least two directories")
         total_ratio = args.train_ratio + args.val_ratio + args.test_ratio
         if abs(total_ratio - 1.0) > 0.001:
-            print(f"Error: Las proporciones deben sumar 1.0, pero suman {total_ratio}")
-            print(f"Train: {args.train_ratio}, Validación: {args.val_ratio}, Test: {args.test_ratio}")
-            return
-        
-        # Verificar que todos los directorios de entrada existan
+            parser.error(f"split ratios must add up to 1.0, got {total_ratio}")
         for input_dir in args.input_dirs:
-            if not os.path.exists(input_dir):
-                print(f"Error: El directorio {input_dir} no existe.")
-                return
-        
-        print(f"Iniciando fusión de {len(args.input_dirs)} datasets...")
-        for i, input_dir in enumerate(args.input_dirs):
-            print(f"Dataset {i+1}: {input_dir}")
-        
-        # Configuración de splits
-        split_config = {
-            'train': args.train_ratio,
-            'valid': args.val_ratio,
-            'test': args.test_ratio
-        }
-        
-        # Fusionar datasets
-        stats = merge_datasets(
-            args.input_dirs, 
-            args.output_dir, 
-            class_mapping, 
-            target_classes, 
-            split_config, 
-            args.use_remapping
+            if not os.path.isdir(input_dir):
+                parser.error(f"input directory does not exist: {input_dir}")
+
+        print(f"Merging {len(args.input_dirs)} datasets...")
+        integrity = di.IntegrityConfig(
+            phash_threshold=args.phash_threshold,
+            ncc_min=args.ncc_min,
+            mirror_aware=not args.no_mirror,
+            link_stems=not args.no_stem_links,
+            stem_dedup=not args.no_stem_dedup,
+            orb_link=not args.no_orb_link,
+            seed=args.seed,
+            split_mode=args.split_mode,
+            source_priority=args.source_priority,
         )
-        
-        print(f"\n✅ Datasets fusionados correctamente!")
-        print(f"Dataset de salida: {args.output_dir}")
+        decisions = parse_decisions(args.decision)
+        try:
+            family_rules = tuple([di.parse_family_rule(t) for t in args.family]
+                                 + [di.parse_family_rule('source=.*', whole_source=tag) for tag in args.single_group_source])
+        except ValueError as exc:
+            parser.error(str(exc))
+        integrity.family_rules = family_rules
+        integrity.max_group_size = args.max_group_size
+        try:
+            drop_image_classes = damage_dropped_sources(args.config, decisions) if args.damage_drop == 'image' else []
+            merge_datasets(
+                args.input_dirs,
+                args.output_dir,
+                class_mapping,
+                target_classes,
+                {'train': args.train_ratio, 'valid': args.val_ratio, 'test': args.test_ratio},
+                args.use_remapping,
+                source_names=args.source_names,
+                integrity=integrity,
+                keep_emptied=not args.drop_emptied,
+                include_unlabeled=args.include_unlabeled,
+                overwrite=args.overwrite,
+                workers=args.workers,
+                allow_unmapped=args.allow_unmapped,
+                report_extras={'config': os.path.abspath(args.config), 'decisions': decisions,
+                               'damage_drop': args.damage_drop},
+                drop_image_classes=drop_image_classes,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        print(f"\nDataset de salida: {args.output_dir}")
         print(f"Archivo de configuración: {args.output_dir}/data.yaml")
     else:
         # Modo de procesamiento de dataset individual
